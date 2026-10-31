@@ -734,7 +734,10 @@ def test_bad_game_weight_leaves_every_parameter_gradient_finite():
     from src.networks.katago_v7 import build_katago_v7_net
     net = build_katago_v7_net(board_size=19)
     lf = KataGoV7Loss(action_size=A)
-    out = net(torch.randn(B, 22, 19, 19), torch.randn(B, 19))
+    sp = torch.randn(B, 22, 19, 19)
+    sp[:, 0:1] = 1.0
+    gl = torch.randn(B, 19)
+    out = net(sp, gl)
     lbl = _lbl()
     lbl['ownership'] = torch.zeros(B, 1, 19, 19)
     lbl['seki'] = torch.zeros(B, 1, 19, 19)
@@ -758,7 +761,10 @@ def test_zero_coefficient_guard_still_keeps_the_graph():
     from src.networks.katago_v7 import build_katago_v7_net
     net = build_katago_v7_net(board_size=19)
     lf = build_v7_stage1_loss(action_size=A)
-    out = net(torch.randn(B, 22, 19, 19), torch.randn(B, 19))
+    sp = torch.randn(B, 22, 19, 19)
+    sp[:, 0:1] = 1.0
+    gl = torch.randn(B, 19)
+    out = net(sp, gl)
     lbl = _lbl()
     lbl['ownership'] = torch.zeros(B, 1, 19, 19)
     lbl['seki'] = torch.zeros(B, 1, 19, 19)

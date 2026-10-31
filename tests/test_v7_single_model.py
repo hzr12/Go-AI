@@ -104,17 +104,18 @@ def test_both_sources_feed_the_identical_architecture():
     两边数据布局完全不同（一段实时算、一段预算好），但喂给模型的张量形状
     必须一致，否则 `load_state_dict` 承接就是空话。
     """
+    from src.networks.katago_v7 import NBT_TF_CFG
+
     net = build_katago_v7_net(board_size=BOARD)
     n_v7 = sum(p.numel() for p in net.parameters())
     # 取 stem.weight（按 state_dict 排序是第一个参数字段，buffer 不参与 .parameters()）
-    first = net.stem.weight
+    first = net.conv_spatial.weight
     assert first.shape[1] == 22, f'V7 stem 应吃 22 通道，实得 {first.shape}'
     # 12 通道的旧结构通道数不同 ⇒ 权重形状不同，承接必然失败
     se = SupervisedDataset.__mro__  # 仅确认父类还在位
     assert SupervisedDataset is not None and len(se) >= 2
     # 默认纯 nbt（GAU 已关，gau_positions=None），全 10 块 [nbt,nbt]；
-    # 总参 10,579,561（头 BN 去 gamma 后，见 `NBT_TF_CFG['params_total']`）。
-    assert n_v7 == 10_579_561, n_v7
+    assert n_v7 == int(NBT_TF_CFG['params_total']), n_v7
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +214,8 @@ def test_weights_carry_from_board_level_to_packed_stage(tmp_path):
     # V7 的前向吃**两份**输入（22 空间 + 19 全局）—— 两段数据都得同时提供
     x = torch.randn(2, 22, BOARD, BOARD)
     g = torch.randn(2, 19)
+    # mask 通道（第 0 通道）必须是合法的 0/1 棋盘掩码，否则 gpool 会除零
+    x[:, 0:1] = 1.0
     net_a.eval(), net_c.eval()
     with torch.inference_mode():
         ya = net_a(x, g)['policy_logits']

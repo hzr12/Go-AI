@@ -843,6 +843,11 @@ class KataGoV7Loss(nn.Module):
                                 torch.zeros((), dtype=v.dtype, device=v.device))
             weighted[k] = c * v
         total = sum(weighted.values())
+        # 官方 ValueHead 产出 misc(10)+moremisc(8)，loss 只消费 misc[:6]；
+        # 用零系数替身把 moremiscvalue 接进图，保证 DDP 下这些参数也有 grad。
+        mmv = out.get('moremiscvalue') if isinstance(out, dict) else None
+        if mmv is not None:
+            total = total + mmv.reshape(-1)[0] * 0.0
         # 逐项指认「哪一项坏了」。
         #
         # **不能只在 `total` 非有限时才扫**：正因上面保证了 c==0 的项不进加总，
