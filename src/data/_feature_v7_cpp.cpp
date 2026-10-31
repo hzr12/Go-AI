@@ -21,6 +21,19 @@ static constexpr int MAX_BUDGET = 25000;
 
 enum Color : int8_t { EMPTY = 0, BLACK = 1, WHITE = 2, WALL = 3 };
 
+// Official 4-neighborhood order: up, left, right, down.  The flat offsets
+// (±1) must never be applied without the row check, or column 0/18 wraps to
+// the other side of the board (the Python reference uses a walled board).
+static inline int neighbors4(int p, int* out) {
+    const int r = p / 19, c = p - r * 19;
+    int k = 0;
+    if (r > 0) out[k++] = p - 19;
+    if (c > 0) out[k++] = p - 1;
+    if (c < 18) out[k++] = p + 1;
+    if (r < 18) out[k++] = p + 19;
+    return k;
+}
+
 // ===========================================================================
 // Label chains (4-connected components)
 // ===========================================================================
@@ -42,10 +55,11 @@ static void label_chains(const int8_t* colors, int color,
         int h = 0;
         while (h < (int)q.size()) {
             int cur = q[h++];
-            int neigh[] = {-19, -1, 1, 19};
-            for (int d : neigh) {
-                int adj = cur + d;
-                if (adj < 0 || adj >= N || colors[adj] != color || chain_of[adj] != -1) continue;
+            int nb[4];
+            int nn = neighbors4(cur, nb);
+            for (int t = 0; t < nn; ++t) {
+                int adj = nb[t];
+                if (colors[adj] != color || chain_of[adj] != -1) continue;
                 chain_of[adj] = cid;
                 q.push_back(adj);
             }
@@ -59,10 +73,11 @@ static void label_chains(const int8_t* colors, int color,
         std::vector<int> li;
         std::vector<bool> counted(N, false);
         for (int stone : stones[ci]) {
-            int neigh[] = {-19, -1, 1, 19};
-            for (int d : neigh) {
-                int adj = stone + d;
-                if (adj < 0 || adj >= N || colors[adj] != EMPTY || counted[adj]) continue;
+            int nb[4];
+            int nn = neighbors4(stone, nb);
+            for (int t = 0; t < nn; ++t) {
+                int adj = nb[t];
+                if (colors[adj] != EMPTY || counted[adj]) continue;
                 counted[adj] = true;
                 li.push_back(adj);
             }
@@ -110,10 +125,10 @@ struct LBoard {
     bool is_legal(int loc, int pla) const {
         if (colors[loc] != EMPTY || loc == ko_loc) return false;
         int8_t opp = (pla == BLACK) ? WHITE : BLACK;
-        int neigh[] = {-19, -1, 1, 19};
-        for (int d : neigh) {
-            int adj = loc + d;
-            if (adj < 0 || adj >= N) continue;
+        int nb[4];
+        int nn = neighbors4(loc, nb);
+        for (int t = 0; t < nn; ++t) {
+            int adj = nb[t];
             int8_t c = colors[adj];
             if (c == EMPTY) return true;
             if (c == pla) {
@@ -133,10 +148,11 @@ static int find_liberties(const LBoard& bd, int loc, std::vector<int>& buf, int 
     std::set<int> seen(buf.begin() + buf_start, buf.begin() + buf_idx);
     int added = 0;
     for (int stone : bd.chains[bd.chain_of[loc]]) {
-        int neigh[] = {-19, -1, 1, 19};
-        for (int d : neigh) {
-            int adj = stone + d;
-            if (adj < 0 || adj >= N || bd.colors[adj] != EMPTY) continue;
+        int nb[4];
+        int nn = neighbors4(stone, nb);
+        for (int t = 0; t < nn; ++t) {
+            int adj = nb[t];
+            if (bd.colors[adj] != EMPTY) continue;
             if (seen.count(adj)) continue;
             seen.insert(adj);
             while ((int)buf.size() <= buf_idx + added) buf.push_back(0);
@@ -152,10 +168,11 @@ static int find_liberty_gaining_captures(const LBoard& bd, int loc, std::vector<
     std::set<int> seen_cap, seen_pt(buf.begin() + buf_start, buf.begin() + buf_idx);
     int added = 0;
     for (int stone : bd.chains[bd.chain_of[loc]]) {
-        int neigh[] = {-19, -1, 1, 19};
-        for (int d : neigh) {
-            int adj = stone + d;
-            if (adj < 0 || adj >= N || bd.colors[adj] != opp) continue;
+        int nb[4];
+        int nn = neighbors4(stone, nb);
+        for (int t = 0; t < nn; ++t) {
+            int adj = nb[t];
+            if (bd.colors[adj] != opp) continue;
             int cid = bd.chain_of[adj];
             if (cid < 0 || (int)bd.libs[cid].size() != 1) continue;
             if (seen_cap.count(cid)) continue;
@@ -174,11 +191,10 @@ static int find_liberty_gaining_captures(const LBoard& bd, int loc, std::vector<
 // Helper: num immediate liberties of a location (adjacent EMPTY cells)
 static int num_immediate_liberties(const LBoard& bd, int loc) {
     int k = 0;
-    int neigh[] = {-19, -1, 1, 19};
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
-        if (bd.colors[adj] == EMPTY) k++;
+    int nb[4];
+    int nn = neighbors4(loc, nb);
+    for (int t = 0; t < nn; ++t) {
+        if (bd.colors[nb[t]] == EMPTY) k++;
     }
     return k;
 }
@@ -187,11 +203,11 @@ static int num_immediate_liberties(const LBoard& bd, int loc) {
 static bool would_be_ko_capture(const LBoard& bd, int loc, int8_t pla) {
     if (bd.colors[loc] != EMPTY) return false;
     int8_t opp = (pla == BLACK) ? WHITE : BLACK;
-    int neigh[] = {-19, -1, 1, 19};
+    int nb[4];
+    int nn = neighbors4(loc, nb);
     int opp_capturable_loc = -1;
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
+    for (int t = 0; t < nn; ++t) {
+        int adj = nb[t];
         int8_t c = bd.colors[adj];
         if (c == EMPTY || c == WALL) return false;
         if (c != opp) return false;
@@ -211,10 +227,10 @@ static bool has_liberty_gaining_captures(const LBoard& bd, int loc) {
     int8_t color = bd.stone(loc);
     int8_t opp = (color == BLACK) ? WHITE : BLACK;
     for (int stone : bd.chains[bd.chain_of[loc]]) {
-        int neigh[] = {-19, -1, 1, 19};
-        for (int d : neigh) {
-            int adj = stone + d;
-            if (adj < 0 || adj >= N) continue;
+        int nb[4];
+        int nn = neighbors4(stone, nb);
+        for (int t = 0; t < nn; ++t) {
+            int adj = nb[t];
             if (bd.colors[adj] == opp && bd.num_liberties(adj) == 1) return true;
         }
     }
@@ -228,10 +244,10 @@ static int num_liberties_after_play(LBoard& bd, int loc, int8_t pla, int max_lib
     int num_captured_groups = 0;
     int captured_group_heads[4];
     
-    int neigh[] = {-19, -1, 1, 19};
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
+    int nb0[4];
+    int nn0 = neighbors4(loc, nb0);
+    for (int t = 0; t < nn0; ++t) {
+        int adj = nb0[t];
         if (bd.colors[adj] == EMPTY) {
             libs.push_back(adj);
             if ((int)libs.size() >= max_libs) return max_libs;
@@ -258,9 +274,8 @@ static int num_liberties_after_play(LBoard& bd, int loc, int8_t pla, int max_lib
     
     int num_connecting_groups = 0;
     int connecting_group_heads[4];
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
+    for (int t = 0; t < nn0; ++t) {
+        int adj = nb0[t];
         if (bd.colors[adj] == pla) {
             int cid = bd.chain_of[adj];
             bool already_found = false;
@@ -272,8 +287,10 @@ static int num_liberties_after_play(LBoard& bd, int loc, int8_t pla, int max_lib
                 // Walk the chain
                 int cur = adj;
                 do {
-                    for (int k = 0; k < 4; k++) {
-                        int possible_lib = cur + neigh[k];
+                    int cnb[4];
+                    int cnn = neighbors4(cur, cnb);
+                    for (int k = 0; k < cnn; k++) {
+                        int possible_lib = cnb[k];
                         if (possible_lib != loc && would_be_empty(possible_lib)) {
                             bool already_counted = false;
                             for (int l = 0; l < (int)libs.size(); l++) {
@@ -313,11 +330,10 @@ static int num_liberties_after_play(LBoard& bd, int loc, int8_t pla, int max_lib
 // Helper: count heuristic connection liberties x2 (not deduped, per C++ original)
 static int count_heuristic_connection_liberties_x2(const LBoard& bd, int loc, int8_t pla) {
     int total = 0;
-    int8_t opp = (pla == BLACK) ? WHITE : BLACK;
-    int neigh[] = {-19, -1, 1, 19};
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
+    int nb[4];
+    int nn = neighbors4(loc, nb);
+    for (int t = 0; t < nn; ++t) {
+        int adj = nb[t];
         if (bd.colors[adj] == pla) {
             int nl = bd.num_liberties(adj);
             if (nl > 1) total += nl * 2 - 3;
@@ -326,81 +342,100 @@ static int count_heuristic_connection_liberties_x2(const LBoard& bd, int loc, in
     return total;
 }
 
-// Helper: check if two locations are adjacent
+// Helper: check if two locations are adjacent (row/column aware)
 static bool is_adjacent(int loc0, int loc1, int w) {
-    int delta = loc1 - loc0;
-    return (delta == -w || delta == -1 || delta == 1 || delta == w);
+    (void)w;
+    int nb[4];
+    int nn = neighbors4(loc0, nb);
+    for (int t = 0; t < nn; ++t)
+        if (nb[t] == loc1) return true;
+    return false;
 }
 
 static void play_move(LBoard& bd, int loc, int8_t pla) {
     int8_t opp = (pla == BLACK) ? WHITE : BLACK;
     bd.colors[loc] = pla;
+
+    // Collect friendly chains to merge and enemy chains to update, exactly
+    // like the Python reference `_Board._play`.
     std::vector<int> merged = {loc};
-    std::set<int> lib_set;
-    
-    int neigh[] = {-19, -1, 1, 19};
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
-        if (bd.colors[adj] == EMPTY) lib_set.insert(adj);
-    }
-    
-    std::vector<int> captured_chains;
-    std::set<int> seen_friends, seen_enemies;
-    for (int d : neigh) {
-        int adj = loc + d;
-        if (adj < 0 || adj >= N) continue;
-        if (bd.colors[adj] == pla) {
+    std::set<int> merged_cids, opp_seen;
+    std::vector<int> opp_cids;
+    int nb[4];
+    int nn = neighbors4(loc, nb);
+    for (int t = 0; t < nn; ++t) {
+        int adj = nb[t];
+        int8_t c = bd.colors[adj];
+        if (c == pla) {
             int cid = bd.chain_of[adj];
-            if (cid >= 0 && seen_friends.insert(cid).second) {
-                for (int s : bd.chains[cid]) {
-                    bool is_new = true;
-                    for (int m : merged) if (m == s) { is_new = false; break; }
-                    if (is_new) merged.push_back(s);
-                    bd.chain_of[s] = -1;
+            if (cid >= 0 && merged_cids.insert(cid).second)
+                merged.insert(merged.end(), bd.chains[cid].begin(), bd.chains[cid].end());
+        } else if (c == opp) {
+            int cid = bd.chain_of[adj];
+            if (cid >= 0 && opp_seen.insert(cid).second) opp_cids.push_back(cid);
+        }
+    }
+
+    int nid = bd.n_chains;
+    bd.n_chains = nid + 1;
+    for (int q : merged) bd.chain_of[q] = nid;
+    if ((int)bd.chains.size() <= nid) {
+        bd.chains.resize(nid + 1);
+        bd.libs.resize(nid + 1);
+    }
+    bd.chains[nid] = merged;
+
+    // Each adjacent enemy chain loses the liberty at `loc`; zero => captured.
+    std::vector<int> captured;
+    for (int cid : opp_cids) {
+        auto& L = bd.libs[cid];
+        for (size_t i = 0; i < L.size();) {
+            if (L[i] == loc) L.erase(L.begin() + i);
+            else ++i;
+        }
+        if (L.empty()) captured.push_back(cid);
+    }
+
+    int num_captured = 0;
+    for (int cid : captured) {
+        for (int q : bd.chains[cid]) {
+            bd.colors[q] = EMPTY;
+            bd.chain_of[q] = -1;
+            num_captured++;
+        }
+    }
+
+    // New chain's liberties are recomputed after captures.
+    std::set<int> libset;
+    for (int q : merged) {
+        int qnb[4];
+        int qnn = neighbors4(q, qnb);
+        for (int t = 0; t < qnn; ++t)
+            if (bd.colors[qnb[t]] == EMPTY) libset.insert(qnb[t]);
+    }
+    bd.libs[nid].assign(libset.begin(), libset.end());
+
+    // Captured points become liberties of adjacent surviving chains.
+    for (int cid : captured) {
+        for (int q : bd.chains[cid]) {
+            int qnb[4];
+            int qnn = neighbors4(q, qnb);
+            for (int t = 0; t < qnn; ++t) {
+                int other = bd.chain_of[qnb[t]];
+                if (other >= 0 && other < nid) {
+                    auto& L = bd.libs[other];
+                    if (std::find(L.begin(), L.end(), q) == L.end()) L.push_back(q);
                 }
-                for (int l : bd.libs[cid]) lib_set.insert(l);
-            }
-        } else if (bd.colors[adj] == opp) {
-            int cid = bd.chain_of[adj];
-            if (cid >= 0 && seen_enemies.insert(cid).second) {
-                if ((int)bd.libs[cid].size() == 1) captured_chains.push_back(cid);
-                for (int l : bd.libs[cid]) lib_set.erase(l);
             }
         }
     }
-    
-    for (int cid : captured_chains) {
-        for (int s : bd.chains[cid]) bd.colors[s] = EMPTY;
-    }
-    
-    std::vector<std::vector<int>> new_chains;
-    std::vector<std::vector<int>> new_libs_vec;
-    int offset = 0;
-    for (int i = 0; i < (int)bd.chains.size(); ++i) {
-        if (std::find(captured_chains.begin(), captured_chains.end(), i) != captured_chains.end()) continue;
-        for (int s : bd.chains[i]) {
-            if (s != loc) bd.chain_of[s] = offset;
-        }
-        new_chains.push_back(bd.chains[i]);
-        new_libs_vec.push_back(bd.libs[i]);
-        offset++;
-    }
-    new_chains.push_back(merged);
-    new_libs_vec.push_back(std::vector<int>(lib_set.begin(), lib_set.end()));
-    
-    bd.chains = new_chains;
-    bd.libs = new_libs_vec;
-    bd.n_chains = (int)bd.chains.size();
-    bd.chain_of[loc] = bd.n_chains - 1;
-    
+
+    // Ko: capture exactly one stone, new chain is a single stone with one liberty.
     bd.ko_loc = -1;
-    if (captured_chains.size() == 1 && merged.size() == 1 && lib_set.size() == 1) {
-        for (int s : bd.chains[captured_chains[0]]) {
-            int dr = abs(s / 19 - loc / 19), dc = abs(s % 19 - loc % 19);
-            if (dr <= 1 && dc <= 1 && dr + dc == 1) {
-                bd.ko_loc = s;
-                break;
+    if (num_captured == 1 && merged.size() == 1 && bd.libs[nid].size() == 1) {
+        for (int cid : captured) {
+            for (int q : bd.chains[cid]) {
+                if (is_adjacent(q, loc, 19)) { bd.ko_loc = q; break; }
             }
         }
     }
@@ -415,9 +450,7 @@ static void undo_move(LBoard& bd, const std::vector<int8_t>& saved_colors, int s
     bd.chains = saved_chains;
     bd.libs = saved_libs;
     bd.n_chains = saved_n_chains;
-    for (int i = 0; i < N; ++i) {
-        if (bd.colors[i] != EMPTY) bd.chain_of[i] = -1;
-    }
+    for (int i = 0; i < N; ++i) bd.chain_of[i] = -1;
     for (int cid = 0; cid < bd.n_chains; ++cid) {
         for (int s : bd.chains[cid]) bd.chain_of[s] = cid;
     }
@@ -432,6 +465,7 @@ static bool search_ladder(LBoard& bd, int loc, bool defender_first,
     if (bd.stone(loc) != BLACK && bd.stone(loc) != WHITE) return false;
     
     int libs = bd.num_liberties(loc);
+    if (libs <= 0) return false;
     if (libs > 2 || (defender_first && libs > 1)) return false;
     
     int8_t pla = bd.stone(loc);
@@ -494,10 +528,10 @@ static bool search_ladder(LBoard& bd, int loc, bool defender_first,
                     int8_t opp = (pla == BLACK) ? WHITE : BLACK;
                     int num_immediate = 0, num_caps = 0, pot_from_caps = 0;
                     int num_conn = 0, max_conn = 0;
-                    int neigh[] = {-19, -1, 1, 19};
-                    for (int d : neigh) {
-                        int adj = last_move + d;
-                        if (adj < 0 || adj >= N) continue;
+                    int bn[4];
+                    int bnn = neighbors4(last_move, bn);
+                    for (int t = 0; t < bnn; ++t) {
+                        int adj = bn[t];
                         int8_t c = bd.colors[adj];
                         if (c == EMPTY) {
                             num_immediate++;
@@ -533,8 +567,8 @@ static bool search_ladder(LBoard& bd, int loc, bool defender_first,
 
                     // Double-ko death special case (matching KataGo board.cpp:1750-1754)
                     if (libs0 == 0 && libs1 == 0
-                        && would_be_ko_capture(bd, buf[start], pla)
-                        && would_be_ko_capture(bd, buf[start + 1], pla)) {
+                        && would_be_ko_capture(bd, buf[start], opp)
+                        && would_be_ko_capture(bd, buf[start + 1], opp)) {
                         if (num_liberties_after_play(bd, buf[start], pla, 3) <= 2
                             && num_liberties_after_play(bd, buf[start + 1], pla, 3) <= 2) {
                             if (!has_liberty_gaining_captures(bd, loc)) {
@@ -568,6 +602,26 @@ static bool search_ladder(LBoard& bd, int loc, bool defender_first,
                 }
             }
             move_cur[stack_idx] = 0;
+        } else {
+            // Returning from a deeper search (Python's `else` branch).
+            // Undo this level's move before trying the next one.
+            if (from_deeper) {
+                undo_move(bd, saved_colors.back(), saved_ko.back(),
+                          saved_chains.back(), saved_libs.back(), saved_n_chains.back());
+                saved_colors.pop_back(); saved_ko.pop_back();
+                saved_chains.pop_back(); saved_libs.pop_back(); saved_n_chains.pop_back();
+            }
+            if (is_defender && !return_value) {
+                from_deeper = true;
+                stack_idx--;
+                continue;
+            }
+            if (!is_defender && return_value) {
+                from_deeper = true;
+                stack_idx--;
+                continue;
+            }
+            move_cur[stack_idx]++;
         }
         
         if (move_cur[stack_idx] >= move_len[stack_idx]) {
@@ -637,9 +691,7 @@ static bool search_attacker_first_2_libs(LBoard& bd, int loc,
         bd.chains = saved_chains;
         bd.libs = saved_libs;
         bd.n_chains = saved_n_chains;
-        for (int i = 0; i < N; ++i) {
-            if (bd.colors[i] != EMPTY) bd.chain_of[i] = -1;
-        }
+        for (int i = 0; i < N; ++i) bd.chain_of[i] = -1;
         for (int cid = 0; cid < bd.n_chains; ++cid) {
             for (int s : bd.chains[cid]) bd.chain_of[s] = cid;
         }
@@ -704,158 +756,471 @@ static void iter_ladders(LBoard& bd, int8_t opp,
 }
 
 // ===========================================================================
-// Benson area (TAX_NONE)
+// Benson area (TAX_NONE) — port of feature_v7.area_ownership_map
 // ===========================================================================
-static void compute_area_tax_none(const int8_t* colors, int8_t* area) {
-    std::memset(area, 0, N);
-    
-    std::vector<int> black_cof, white_cof;
-    std::vector<std::vector<int>> black_ch, white_ch;
-    std::vector<std::vector<int>> black_libs, white_libs;
-    
-    label_chains(colors, BLACK, black_cof, black_ch, black_libs);
-    label_chains(colors, WHITE, white_cof, white_ch, white_libs);
-    
-    std::vector<bool> black_alive(black_ch.size(), false);
-    std::vector<bool> white_alive(white_ch.size(), false);
-    for (size_t i = 0; i < black_ch.size(); ++i)
-        if ((int)black_libs[i].size() >= 2) black_alive[i] = true;
-    for (size_t i = 0; i < white_ch.size(); ++i)
-        if ((int)white_libs[i].size() >= 2) white_alive[i] = true;
-    
-    for (size_t i = 0; i < black_ch.size(); ++i) {
-        if (black_alive[i]) {
-            for (int s : black_ch[i]) area[s] = BLACK;
+static int label_regions(const int8_t* b, int8_t opp, std::vector<int>& rid) {
+    rid.assign(N, 0);
+    std::vector<int> stack;
+    stack.reserve(N);
+    int nreg = 0;
+    for (int i = 0; i < N; ++i) {
+        if (rid[i] != 0 || (b[i] != EMPTY && b[i] != opp)) continue;
+        ++nreg;
+        rid[i] = nreg;
+        stack.clear();
+        stack.push_back(i);
+        while (!stack.empty()) {
+            int cur = stack.back();
+            stack.pop_back();
+            int nb[4];
+            int nn = neighbors4(cur, nb);
+            for (int t = 0; t < nn; ++t) {
+                int q = nb[t];
+                if (rid[q] != 0 || (b[q] != EMPTY && b[q] != opp)) continue;
+                rid[q] = nreg;
+                stack.push_back(q);
+            }
         }
     }
-    for (size_t i = 0; i < white_ch.size(); ++i) {
-        if (white_alive[i]) {
-            for (int s : white_ch[i]) area[s] = WHITE;
+    // Official buildRegion only starts regions from empty points: drop a
+    // component made solely of opponent stones.
+    std::vector<char> has_empty(nreg + 1, 0);
+    for (int i = 0; i < N; ++i)
+        if (b[i] == EMPTY && rid[i] != 0) has_empty[rid[i]] = 1;
+    for (int i = 0; i < N; ++i)
+        if (rid[i] != 0 && !has_empty[rid[i]]) rid[i] = 0;
+    return nreg;
+}
+
+static int label_color(const int8_t* b, int8_t color, std::vector<int>& cid) {
+    cid.assign(N, 0);
+    std::vector<int> stack;
+    stack.reserve(N);
+    int nc = 0;
+    for (int i = 0; i < N; ++i) {
+        if (b[i] != color || cid[i] != 0) continue;
+        ++nc;
+        cid[i] = nc;
+        stack.clear();
+        stack.push_back(i);
+        while (!stack.empty()) {
+            int cur = stack.back();
+            stack.pop_back();
+            int nb[4];
+            int nn = neighbors4(cur, nb);
+            for (int t = 0; t < nn; ++t) {
+                int q = nb[t];
+                if (cid[q] != 0 || b[q] != color) continue;
+                cid[q] = nc;
+                stack.push_back(q);
+            }
         }
     }
-    
-    for (int t = 0; t < N; ++t) {
-        if (colors[t] != EMPTY) continue;
-        bool adj_b = false, adj_w = false;
-        int neigh[] = {-19, -1, 1, 19};
-        for (int d : neigh) {
-            int adj = t + d;
-            if (adj < 0 || adj >= N) continue;
-            if (area[adj] == BLACK) adj_b = true;
-            if (area[adj] == WHITE) adj_w = true;
-        }
-        if (adj_b && !adj_w) area[t] = BLACK;
-        else if (adj_w && !adj_b) area[t] = WHITE;
+    return nc;
+}
+
+// Board::calculateAreaForPla (board.cpp:1949-2244).  `result` is shared
+// between the black call and the white call; the order matters.
+static void area_for_pla(const int8_t* b, const std::vector<int>& pc, int nchain,
+                         int8_t pla, bool suicide_legal, int8_t* result) {
+    const int8_t opp = (pla == BLACK) ? WHITE : BLACK;
+    std::vector<int> rid;
+    int nreg = label_regions(b, opp, rid);
+
+    std::vector<std::vector<int>> pts(nreg + 1);
+    std::vector<int> esize(nreg + 1, 0);
+    for (int i = 0; i < N; ++i) {
+        int r = rid[i];
+        if (r == 0) continue;
+        pts[r].push_back(i);
+        if (suicide_legal || b[i] == EMPTY) esize[r]++;
     }
-    
-    for (int u = 0; u < N; ++u) {
-        if (area[u] == 0 && colors[u] != EMPTY) {
-            area[u] = colors[u];
+
+    // Vital pairs.  Deduplicate by (point, chain), then require that every
+    // eligible point of the region touches the chain; the denominator is the
+    // eligible-point count, not the full region size.
+    std::vector<int> vital_count(nchain + 1, 0);
+    std::vector<std::vector<int>> vital_chains(nreg + 1);
+    std::vector<int> cnt(nchain + 1, 0);
+    std::vector<int> touched;
+    for (int r = 1; r <= nreg; ++r) {
+        if (pts[r].empty() || esize[r] == 0) continue;
+        touched.clear();
+        for (int p : pts[r]) {
+            if (!(suicide_legal || b[p] == EMPTY)) continue;
+            int nb[4];
+            int nn = neighbors4(p, nb);
+            int seen[4];
+            int ns = 0;
+            for (int t = 0; t < nn; ++t) {
+                int c = pc[nb[t]];
+                if (c == 0) continue;
+                bool dup = false;
+                for (int z = 0; z < ns; ++z)
+                    if (seen[z] == c) { dup = true; break; }
+                if (!dup) seen[ns++] = c;
+            }
+            for (int z = 0; z < ns; ++z) {
+                int c = seen[z];
+                if (cnt[c]++ == 0) touched.push_back(c);
+            }
         }
+        for (int c : touched) {
+            if (cnt[c] >= esize[r]) {
+                vital_count[c]++;
+                vital_chains[r].push_back(c);
+            }
+            cnt[c] = 0;
+        }
+    }
+
+    // Benson fixed point.  Only the chains killed in *this* round propagate
+    // borders (Python uses `newly[pc]`, not all killed chains).
+    std::vector<char> killed(nchain + 1, 0);
+    std::vector<char> bordered(nreg + 1, 0);
+    while (true) {
+        std::vector<int> newly;
+        for (int c = 1; c <= nchain; ++c)
+            if (!killed[c] && vital_count[c] < 2) newly.push_back(c);
+        if (newly.empty()) break;
+
+        std::vector<char> is_new(nchain + 1, 0);
+        for (int c : newly) { killed[c] = 1; is_new[c] = 1; }
+
+        std::vector<char> around(N, 0);
+        for (int p = 0; p < N; ++p) {
+            int c = pc[p];
+            if (c == 0 || !is_new[c]) continue;
+            int nb[4];
+            int nn = neighbors4(p, nb);
+            for (int t = 0; t < nn; ++t) around[nb[t]] = 1;
+        }
+
+        std::vector<char> just_bordered(nreg + 1, 0);
+        bool any = false;
+        for (int r = 1; r <= nreg; ++r) {
+            if (bordered[r]) continue;
+            bool hit = false;
+            for (int p : pts[r])
+                if (around[p]) { hit = true; break; }
+            if (!hit) continue;
+            just_bordered[r] = 1;
+            bordered[r] = 1;
+            any = true;
+        }
+        if (!any) continue;
+
+        for (int r = 1; r <= nreg; ++r)
+            if (just_bordered[r])
+                for (int c : vital_chains[r]) vital_count[c]--;
+    }
+
+    // Unconditionally alive chains: write their own color.
+    for (int p = 0; p < N; ++p) {
+        int c = pc[p];
+        if (c != 0 && !killed[c]) result[p] = pla;
+    }
+
+    // Territory: numInternalSpacesMax2, containsOpp, bordersNonPassAlive.
+    std::vector<char> adj_pla(N, 0);
+    for (int p = 0; p < N; ++p) {
+        if (b[p] != pla) continue;
+        adj_pla[p] = 1;
+        int nb[4];
+        int nn = neighbors4(p, nb);
+        for (int t = 0; t < nn; ++t) adj_pla[nb[t]] = 1;
+    }
+    std::vector<int> num_internal(nreg + 1, 0);
+    std::vector<char> contains_opp(nreg + 1, 0);
+    for (int r = 1; r <= nreg; ++r) {
+        int ni = 0;
+        for (int p : pts[r]) {
+            if (!adj_pla[p] && ni < 2) ni++;
+            if (b[p] == opp) contains_opp[r] = 1;
+        }
+        num_internal[r] = ni;
+    }
+
+    // atLeastOnePla is board-wide, not per region.
+    if (nchain > 0) {
+        for (int r = 1; r <= nreg; ++r) {
+            bool should = ((num_internal[r] <= 1) || !contains_opp[r]) && !bordered[r];
+            bool if_empty = !contains_opp[r];
+            if (!should && !if_empty) continue;
+            for (int p : pts[r]) {
+                if (should) result[p] = pla;
+                else if (result[p] == EMPTY) result[p] = pla;
+            }
+        }
+    }
+}
+
+static void compute_area_ownership(const int8_t* colors, bool suicide_legal, int8_t* own) {
+    std::vector<int> bc, wc;
+    int nb = label_color(colors, BLACK, bc);
+    int nw = label_color(colors, WHITE, wc);
+    std::vector<int8_t> result(N, EMPTY);
+    area_for_pla(colors, bc, nb, BLACK, suicide_legal, result.data());
+    area_for_pla(colors, wc, nw, WHITE, suicide_legal, result.data());
+    for (int i = 0; i < N; ++i) {
+        if (result[i] == EMPTY && colors[i] != EMPTY) result[i] = colors[i];
+        own[i] = (result[i] == BLACK) ? 1 : (result[i] == WHITE ? -1 : 0);
     }
 }
 
 // ===========================================================================
 // Batch processing
 // ===========================================================================
-py::object spatial_spatial(
-    py::array_t<int> boards,
-    py::array_t<int> to_play,
-    py::array_t<int> ko,
-    py::array_t<int> my_hist,
-    py::array_t<int> op_hist,
-    py::array_t<int> prev_board,
-    py::array_t<int> prev_prev_board,
-    py::array_t<int> prev_valid,
-    py::array_t<int> prev_prev_valid,
-    int rules_flags) {
-    
+using IntArray = py::array_t<int, py::array::c_style | py::array::forcecast>;
+
+// Run iterLadders on one board and return the ch14 / ch17 planes.
+// `opp == 0` disables the ch17 working-move branch (ch15/ch16 only need ch14).
+static void compute_ladder_planes(const int8_t* raw, int8_t opp, int ko_loc,
+                                  std::vector<char>& lad, std::vector<char>& wrk) {
+    LBoard bd;
+    bd.init(raw, 19);
+    bd.ko_loc = ko_loc;
+    lad.assign(N, 0);
+    wrk.assign(N, 0);
+    std::vector<int> orig_libs(N, 0);
+    for (int i = 0; i < N; ++i)
+        if (bd.colors[i] != EMPTY) orig_libs[i] = bd.num_liberties(i);
+    auto cb = [&](int loc, const std::vector<int>& wm) {
+        int cid = bd.chain_of[loc];
+        for (int s : bd.chains[cid]) lad[s] = 1;
+        if (opp != 0 && bd.colors[loc] == opp && orig_libs[loc] > 1)
+            for (int m : wm) wrk[m] = 1;
+    };
+    iter_ladders(bd, opp, cb);
+}
+
+// Debug/parity API: (B,19,19) int8 ownership map in Python's -1/0/+1 convention.
+py::array_t<int8_t> area_ownership_map(IntArray boards, int rules_flags) {
     auto ob = boards.unchecked<3>();
     const int B = ob.shape(0);
-    
+    py::array_t<int8_t> out({B, 19, 19});
+    auto oo = out.mutable_unchecked<3>();
+    const bool suicide_legal = (rules_flags & 32) != 0;
+    for (int b = 0; b < B; ++b) {
+        int8_t raw[N];
+        for (int i = 0; i < N; ++i) {
+            int v = ob(b, i / 19, i % 19);
+            raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
+        }
+        int8_t own[N];
+        compute_area_ownership(raw, suicide_legal, own);
+        for (int i = 0; i < N; ++i) oo(b, i / 19, i % 19) = own[i];
+    }
+    return out;
+}
+
+// Debug/parity API: run one ladder search.
+py::tuple ladder_debug(IntArray board, int loc, bool defender_first, int ko_loc) {
+    auto ob = board.unchecked<3>();
+    int8_t raw[N];
+    for (int i = 0; i < N; ++i) {
+        int v = ob(0, i / 19, i % 19);
+        raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
+    }
+    LBoard bd;
+    bd.init(raw, 19);
+    bd.ko_loc = ko_loc;
+    std::vector<int> buf;
+    int nc = 0;
+    bool r = search_ladder(bd, loc, defender_first, buf, nc);
+    return py::make_tuple(r, nc);
+}
+
+// Debug/parity API: (ch14, ch17) planes for one board.
+py::tuple ladder_planes(IntArray board, int opp, int ko_loc) {
+    auto ob = board.unchecked<3>();
+    int8_t raw[N];
+    for (int i = 0; i < N; ++i) {
+        int v = ob(0, i / 19, i % 19);
+        raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
+    }
+    std::vector<char> lad, wrk;
+    compute_ladder_planes(raw, (int8_t)opp, ko_loc, lad, wrk);
+    py::array_t<int8_t> la({19, 19}), wa({19, 19});
+    auto ola = la.mutable_unchecked<2>();
+    auto owa = wa.mutable_unchecked<2>();
+    for (int i = 0; i < N; ++i) {
+        ola(i / 19, i % 19) = lad[i];
+        owa(i / 19, i % 19) = wrk[i];
+    }
+    return py::make_tuple(la, wa);
+}
+
+py::object spatial_spatial(
+    IntArray boards,
+    IntArray to_play,
+    IntArray ko,
+    IntArray my_hist,
+    IntArray op_hist,
+    py::object prev_board,
+    py::object prev_prev_board,
+    int rules_flags,
+    py::object prev_valid,
+    py::object prev_prev_valid) {
+
+    auto ob = boards.unchecked<3>();
+    const int B = ob.shape(0);
+
+    const int scoring = rules_flags & 0x1;
+    const int tax = (rules_flags >> 1) & 0x3;
+    if (scoring == 0 && tax != 0) {
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "calculate_area 暂未实现 TAX_SEKI/TAX_ALL 分支");
+        throw py::error_already_set();
+    }
+    const bool has_area = (scoring == 0);
+    const bool suicide_legal = (rules_flags & 32) != 0;
+
+    const bool has_prev = !prev_board.is_none();
+    const bool has_prevprev = !prev_prev_board.is_none();
+    IntArray prev_arr, prevprev_arr, pv_arr, ppv_arr;
+    if (has_prev) prev_arr = prev_board.cast<IntArray>();
+    if (has_prevprev) prevprev_arr = prev_prev_board.cast<IntArray>();
+    if (!prev_valid.is_none()) pv_arr = prev_valid.cast<IntArray>();
+    if (!prev_prev_valid.is_none()) ppv_arr = prev_prev_valid.cast<IntArray>();
+    const int* pv_ptr = pv_arr.size() ? pv_arr.data() : nullptr;
+    const int* ppv_ptr = ppv_arr.size() ? ppv_arr.data() : nullptr;
+
     std::vector<py::ssize_t> shape = {(py::ssize_t)B, SPATIAL, 19, 19};
     py::array_t<float> out(shape);
     std::memset(out.mutable_data(), 0, out.nbytes());
     auto ot = out.mutable_unchecked<4>();
-    
-    std::vector<int> buf(MAX_BUDGET * 2);
-    std::vector<int> working_moves;
-    
+
+    auto otp = to_play.unchecked<1>();
+    auto oko = ko.unchecked<1>();
+    auto omy = my_hist.unchecked<2>();
+    auto oop = op_hist.unchecked<2>();
+
     for (int b = 0; b < B; ++b) {
-        LBoard bd;
-        int8_t raw[N];
+        int8_t raw[N], prev_raw[N], pp_raw[N];
         for (int i = 0; i < N; ++i) {
-            int v = ob(b, i/19, i%19);
-            if (v > 0) raw[i] = BLACK;
-            else if (v < 0) raw[i] = WHITE;
-            else raw[i] = EMPTY;
+            int v = ob(b, i / 19, i % 19);
+            raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
         }
-        bd.init(raw, 19);
-        
-        int8_t opp = (to_play.unchecked<1>()(b) > 0) ? WHITE : BLACK;
-        
+
+        // Resolve prev/prev_prev exactly like Python `resolve_ladder_boards`:
+        // a missing row falls back to the *resolved* previous board.
+        bool p_valid = has_prev;
+        if (has_prev) {
+            if (pv_ptr) p_valid = pv_ptr[b] != 0;
+            if (p_valid) {
+                auto o = prev_arr.unchecked<3>();
+                for (int i = 0; i < N; ++i) {
+                    int v = o(b, i / 19, i % 19);
+                    prev_raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
+                }
+            }
+        }
+        if (!p_valid) std::memcpy(prev_raw, raw, N);
+
+        bool pp_valid = has_prevprev;
+        if (has_prevprev) {
+            if (ppv_ptr) pp_valid = ppv_ptr[b] != 0;
+            if (pp_valid) {
+                auto o = prevprev_arr.unchecked<3>();
+                for (int i = 0; i < N; ++i) {
+                    int v = o(b, i / 19, i % 19);
+                    pp_raw[i] = (v > 0) ? BLACK : ((v < 0) ? WHITE : EMPTY);
+                }
+            }
+        }
+        if (!pp_valid) std::memcpy(pp_raw, prev_raw, N);
+
+        int8_t opp = (otp(b) > 0) ? WHITE : BLACK;      // current-player opponent
+        int8_t cur_opp = opp;                            // ch17 condition
+
         for (int i = 0; i < N; ++i) {
-            ot(b, 0, i/19, i%19) = 1.0f;
-            ot(b, 1, i/19, i%19) = (raw[i] == BLACK) ? 1.0f : 0.0f;
-            ot(b, 2, i/19, i%19) = (raw[i] == WHITE) ? 1.0f : 0.0f;
+            ot(b, 0, i / 19, i % 19) = 1.0f;
+            ot(b, 1, i / 19, i % 19) = (raw[i] == BLACK) ? 1.0f : 0.0f;
+            ot(b, 2, i / 19, i % 19) = (raw[i] == WHITE) ? 1.0f : 0.0f;
         }
-        
-        int k = (int)ko.unchecked<1>()(b);
-        if (k >= 0 && k < N) ot(b, 6, k/19, k%19) = 1.0f;
-        
-        auto omy = my_hist.unchecked<2>();
-        auto oop = op_hist.unchecked<2>();
-        int locs[5] = {(int)oop(b,0), (int)omy(b,0), (int)oop(b,1), (int)omy(b,1), (int)oop(b,2)};
+
+        int k = (int)oko(b);
+        if (k >= 0 && k < N) ot(b, 6, k / 19, k % 19) = 1.0f;
+
+        int locs[5] = {(int)oop(b, 0), (int)omy(b, 0),
+                       (int)oop(b, 1), (int)omy(b, 1), (int)oop(b, 2)};
         for (int ch = 0; ch < 5; ++ch)
             if (locs[ch] >= 0 && locs[ch] < N)
-                ot(b, 9+ch, locs[ch]/19, locs[ch]%19) = 1.0f;
-        
-        // ch3/4/5: liberties (C++ implementation)
+                ot(b, 9 + ch, locs[ch] / 19, locs[ch] % 19) = 1.0f;
+
+        // ch3/4/5 (current board chains; no color split)
+        LBoard bd;
+        bd.init(raw, 19);
         for (int i = 0; i < N; ++i) {
             int libs = bd.num_liberties(i);
-            ot(b, 3, i/19, i%19) = (libs == 1) ? 1.0f : 0.0f;
-            ot(b, 4, i/19, i%19) = (libs == 2) ? 1.0f : 0.0f;
-            ot(b, 5, i/19, i%19) = (libs == 3) ? 1.0f : 0.0f;
+            ot(b, 3, i / 19, i % 19) = (libs == 1) ? 1.0f : 0.0f;
+            ot(b, 4, i / 19, i % 19) = (libs == 2) ? 1.0f : 0.0f;
+            ot(b, 5, i / 19, i % 19) = (libs == 3) ? 1.0f : 0.0f;
         }
 
-        // ch14/15/16/17: ladders (C++ implementation)
-        std::vector<bool> lad_vec(N, false);
-        std::vector<bool> wrk_vec(N, false);
-        int8_t cur_opp = (to_play.unchecked<1>()(b) < 0) ? WHITE : BLACK;
-        std::vector<int> orig_libs(N, 0);
-        for (int ii = 0; ii < N; ++ii)
-            if (bd.colors[ii] != EMPTY) orig_libs[ii] = bd.num_liberties(ii);
-
-        auto ladder_cb = [&](int loc, const std::vector<int>& wm) {
-            int cid = bd.chain_of[loc];
-            for (int s : bd.chains[cid]) lad_vec[s] = true;
-            if (bd.colors[loc] == cur_opp && orig_libs[loc] > 1)
-                for (int m : wm) wrk_vec[m] = true;
-        };
-        iter_ladders(bd, cur_opp, ladder_cb);
-        for (int i = 0; i < N; ++i) {
-            ot(b, 14, i/19, i%19) = lad_vec[i] ? 1.0f : 0.0f;
-            ot(b, 17, i/19, i%19) = wrk_vec[i] ? 1.0f : 0.0f;
-            ot(b, 15, i/19, i%19) = lad_vec[i] ? 1.0f : 0.0f;
-            ot(b, 16, i/19, i%19) = lad_vec[i] ? 1.0f : 0.0f;
+        // ch14/15/16/17.  ch15/ch16 are the same ladder search on the previous
+        // two boards; the current board's ko is used for all three (official
+        // `iterLadders` callers do the same).
+        std::vector<char> lad_cur, wrk_cur, lad_prev, lad_pp;
+        compute_ladder_planes(raw, cur_opp, k, lad_cur, wrk_cur);
+        if (std::memcmp(prev_raw, raw, N) == 0) {
+            lad_prev = lad_cur;
+        } else {
+            std::vector<char> wrk_dummy;
+            compute_ladder_planes(prev_raw, 0, k, lad_prev, wrk_dummy);
+        }
+        if (std::memcmp(pp_raw, prev_raw, N) == 0) {
+            lad_pp = lad_prev;
+        } else if (std::memcmp(pp_raw, raw, N) == 0) {
+            lad_pp = lad_cur;
+        } else {
+            std::vector<char> wrk_dummy;
+            compute_ladder_planes(pp_raw, 0, k, lad_pp, wrk_dummy);
         }
 
-        // ch18/19: area — delegate to Python (full Benson is complex, see feature_v7.py::_area_for_pla)
-        py::object fv = py::module_::import("src.data.feature_v7");
-        py::array_t<int> area = fv.attr("calculate_area")(boards, to_play, rules_flags).cast<py::array_t<int>>();
-        auto area_arr = area.cast<py::array_t<int>>();
-        auto oa = area_arr.unchecked<4>();
         for (int i = 0; i < N; ++i) {
-            ot(b, 18, i/19, i%19) = (oa(b, 0, i/19, i%19) > 0) ? 1.0f : 0.0f;
-            ot(b, 19, i/19, i%19) = (oa(b, 1, i/19, i%19) > 0) ? 1.0f : 0.0f;
+            ot(b, 14, i / 19, i % 19) = lad_cur[i] ? 1.0f : 0.0f;
+            ot(b, 15, i / 19, i % 19) = lad_prev[i] ? 1.0f : 0.0f;
+            ot(b, 16, i / 19, i % 19) = lad_pp[i] ? 1.0f : 0.0f;
+            ot(b, 17, i / 19, i % 19) = wrk_cur[i] ? 1.0f : 0.0f;
+        }
+
+        // ch18/19: Benson area.  TERRITORY is all-zero (no encore in this repo);
+        // TAX_SEKI/TAX_ALL raise above.
+        if (has_area) {
+            int8_t own[N];
+            compute_area_ownership(raw, suicide_legal, own);
+            int tp = (int)otp(b);
+            for (int i = 0; i < N; ++i) {
+                int v = (int)own[i] * tp;
+                ot(b, 18, i / 19, i % 19) = (v > 0) ? 1.0f : 0.0f;
+                ot(b, 19, i / 19, i % 19) = (v < 0) ? 1.0f : 0.0f;
+            }
         }
     }
-    
+
     py::module_ np = py::module_::import("numpy");
     py::object out_obj = py::reinterpret_borrow<py::object>(out.ptr());
     return out_obj.attr("astype")(np.attr("float16"));
 }
 
 PYBIND11_MODULE(_feature_v7_cpp, m) {
-    m.def("spatial_spatial", &spatial_spatial, "V7 spatial features (C++ implementation)");
+    m.def("spatial_spatial", &spatial_spatial,
+          py::arg("boards"), py::arg("to_play"), py::arg("ko"),
+          py::arg("my_hist"), py::arg("op_hist"),
+          py::arg("prev_board") = py::none(),
+          py::arg("prev_prev_board") = py::none(),
+          py::arg("rules_flags") = 0,
+          py::arg("prev_valid") = py::none(),
+          py::arg("prev_prev_valid") = py::none(),
+          "V7 spatial features (C++ implementation)");
+    m.def("area_ownership_map", &area_ownership_map,
+          py::arg("boards"), py::arg("rules_flags") = 0,
+          "V7 Benson ownership map (-1/0/+1, TAX_NONE)");
+    m.def("ladder_debug", &ladder_debug,
+          py::arg("board"), py::arg("loc"), py::arg("defender_first"),
+          py::arg("ko_loc") = -1);
+    m.def("ladder_planes", &ladder_planes,
+          py::arg("board"), py::arg("opp"), py::arg("ko_loc") = -1);
 }

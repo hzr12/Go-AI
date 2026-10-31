@@ -60,3 +60,17 @@ Thumbs.db
 # Windows 保留设备名 'nul' 的残留产物（来源未查明，全量门禁后偶发）
 nul.npz
 tmp_smoke*.py
+
+# 导出/调试脚本和产物（本地用，不追踪）
+run_export_official.py
+run_export_*.py
+compare_*.py
+inspect_*.py
+analyze_*.py
+/export/
+exports/
+goai_v7_*.bin.gz
+goai_v7_*.bin
+katago/KataGo/export_our_*.py
+katago/KataGo/python/export_model_pytorch.py.bak
+*.bin.gz.bak

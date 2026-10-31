@@ -38,11 +38,14 @@ def test_parity_all_channels(n_rows):
     prev_prev_valid = np.ones(B, dtype=np.int32)
 
     out_cpp = cpp_spatial(boards, tp, ko, my, op,
-                          prev_board, prev_prev_board,
-                          prev_valid, prev_prev_valid, 0)
+                          prev_board=prev_board, prev_prev_board=prev_prev_board,
+                          rules_flags=0,
+                          prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
     # Python call with same zero prev boards for fair comparison
     out_py = python_spatial(boards, tp, ko, my, op,
-                            prev_board=prev_board, prev_prev_board=prev_prev_board)
+                            prev_board=prev_board, prev_prev_board=prev_prev_board,
+                            rules_flags=0,
+                            prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
 
     assert out_cpp.shape == out_py.shape == (B, 22, 19, 19)
     # Both should be float16 now
@@ -76,11 +79,13 @@ def test_ch0_to_play_invariant():
     prev_prev_valid = np.zeros(B, dtype=np.int32)
 
     out1 = cpp_spatial(boards, tp, ko, my, op,
-                       prev_board, prev_prev_board,
-                       prev_valid, prev_prev_valid, 0)
+                       prev_board=prev_board, prev_prev_board=prev_prev_board,
+                       rules_flags=0,
+                       prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
     out2 = cpp_spatial(boards, -tp, ko, my, op,
-                       prev_board, prev_prev_board,
-                       prev_valid, prev_prev_valid, 0)
+                       prev_board=prev_board, prev_prev_board=prev_prev_board,
+                       rules_flags=0,
+                       prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
     assert np.allclose(out1[:, 0], out2[:, 0])
 
 
@@ -99,10 +104,12 @@ def test_ch1_ch2_color_invariant():
     prev_prev_valid = np.zeros(B, dtype=np.int32)
 
     out1 = cpp_spatial(boards, tp, ko, my, op,
-                       prev_board, prev_prev_board,
-                       prev_valid, prev_prev_valid, 0)
+                       prev_board=prev_board, prev_prev_board=prev_prev_board,
+                       rules_flags=0,
+                       prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
     out2 = cpp_spatial(boards, -tp, ko, my, op,
-                       prev_board, prev_prev_board,
-                       prev_valid, prev_prev_valid, 0)
+                       prev_board=prev_board, prev_prev_board=prev_prev_board,
+                       rules_flags=0,
+                       prev_valid=prev_valid, prev_prev_valid=prev_prev_valid)
     assert np.allclose(out1[:, 1], out2[:, 1])
     assert np.allclose(out1[:, 2], out2[:, 2])

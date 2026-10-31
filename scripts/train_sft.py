@@ -500,7 +500,8 @@ def v7_batch_features(dataset, idxs, *, boards=None, rules_flags=0):
     后果是全局 ch5（`selfKomi/20`）恒 0、全局 ch18 的 parity 相位按 0 算 ——
     这两维在段 1 拿不到真值，是已知缺口，不在这里假装它有。
     """
-    from src.data.feature_v7 import spatial_channels_v7, global_features_v7
+    from src.data.feature_v7 import global_features_v7
+    from src.data._feature_v7_ext import spatial_channels_v7
     idxs = np.asarray(idxs, dtype=np.int64)
 
     # `V7PackedDataset` 已经把 22 通道**预算好**并位打包存了（`spatial_packed`）。

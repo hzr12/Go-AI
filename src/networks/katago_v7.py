@@ -1,136 +1,160 @@
-"""KataGo NBT + Transformer 主干与四头（官方 V7 输入 22 空间 / 19 全局）。
+"""KataGo b10c384h6nbttflrs 官方结构逐位对齐的 NBT+Transformer 网络。
 
-设计来源：`docs/superpowers/specs/2026-10-01-katago-nbt-tf-design.md` §3（主干）
-与 §4（头）。配置名沿用官方命名法 **`b10c384h6nbttflrs-fson-silu-rsnh`**
-（即 KataGo 发布的 `tf2-b10c384`，其配置 `b10c384h6nbttflrs`）。
+本文件是 V7 主干的**唯一权威实现**。模块树与官方
+`KataGo/python/katago/train/model_pytorch.py` 一一对应，`state_dict()` 键名
+与官方构建的 284 键完全一致（10,576,501 参数）：
 
-形状常量（spec §3）
-------------------
-==========  ====  ====================================================
-常量         值     约束来源
-==========  ====  ====================================================
-``C``        384    trunk 宽度
-``M``        192    nbt 内宽 = C/2，须被 32 整除
-``H``        6      注意力头数 ⇒ ``head_dim = M/H = 32``（对齐主流 attention kernel 的 head_dim 支持集）
-``F``        512    SwiGLU 隐层 = 官方 ``transformer_ffn_channels``
-``B``        10     nbt 块数。每个块 2 个内块（= 官方 tf2 的 ``internal_length=2``）
-``G``        0      无 gpool 块
-输入          22/19  官方 ``fillRowV7``
-==========  ====  ====================================================
+    NbtTfNet
+    ├── conv_spatial            Conv2d(22→384, 3×3, same, bias=False)
+    ├── linear_global           Linear(19→384, bias=False)
+    ├── blocks.N (×10)          NestedBottleneckTransformerBlock（返回残差）
+    │   ├── normactconvp        NormActConv(384→192, fixup_use_gamma=False)
+    │   │   ├── norm.beta       (1,384,1,1)   ← 官方 p 侧**无 gamma**
+    │   │   └── conv.weight     (192,384,1,1)
+    │   ├── blockstack          ModuleList：偶数位 attn、奇数位 ffn
+    │   │   ├── .0/.2           TransformerAttentionBlock（norm1/q/k/v/out_proj/rope_freqs）
+    │   │   └── .1/.3           TransformerFFNBlock（ffn_linear1/_gate/2 + norm）
+    │   └── normactconvq        NormActConv(192→384, fixup_use_gamma=True)
+    │       ├── norm.{beta,gamma} (1,192,1,1) ← 官方 q 侧有 gamma，forward 用 (γ+1)
+    │       └── conv.weight     (384,192,1,1)
+    ├── norm_trunkfinal         NormMask(384, 仅 beta) → SiLU（两步，官方顺序）
+    ├── policy_head             PolicyHead  输出 (N,6,HW+1)，含 pass 通道
+    └── value_head              ValueHead   score-belief 并入本头，输出 (B,842)
 
-三条与本仓既有模型**不同**的语义选择（不是风格偏好，别顺手改回去）
-------------------------------------------------------------------
-1. **全网无 BatchNorm。** 归一化由两种可学习仿射承担：块内的 ``fson``
-   （`NormAct`）与 trunk 末端的 ``rsnh``（`RMSNormMask`）。`fson` 之所以能取代
-   BN，靠的是「残差流方差可解析」：第 i 个残差块给栈贡献方差 1，故该块读到的
-   累计方差是 ``i+1``，把这个事实写进一个逐通道标量 ``K`` 里即可，见
-   ``initialize`` 与 spec §3.3。
-2. **无 dropout。** 对齐官方；旧模型时代的 ``attn_dropout=0.1`` 不进入本模型。
-   双重收益：省激活/掩码两份张量，且 dropout 常是融合注意力的阻碍。
-3. **注意力走 ``backbone._sdpa`` 同一个站点机制**，
-   ``head_dim`` 由 46 变 32。复用它而不是自己调 SDPA，是为了让缩放与
-   后端口径全仓一致 —— spec §6.2 的注意力显存账就是按这条路径估的。
+与旧实现（inner.* 融合块 + fson 语义）的差别及旧 ckpt
+`models/d_v7_a100.pth` 的迁移映射，见 `NbtTfNet._migrate_state_dict_`。
 
- **RoPE 的形状是 spec 唯一未逐字确定的一处**：spec §3.2 只给出参数形状
-``(H, 16, 2)``，没有给「2」的语义。本实现取**二维频率**（``[...,0]`` 乘行坐标、
-``[...,1]`` 乘列坐标，角度 = 二者加权和），它是 2D 旋转位置编码的直接推广，
-且**参数量与 spec 完全一致**。若日后核对 ``model_pytorch.py`` 发现官方是别的
-切法，只需改 ``RoPE2D.forward`` 一处 —— 参数形状不变、预算不变。
+语义对齐要点（全部对照官方源码核实过）：
+- fixup norm：beta 恒有、gamma 仅 q 侧；forward 是 `x·(gamma+1)+beta`，
+  **不是** fson 的 `x·gamma+beta`；输出乘棋盘 mask。
+- mask 取 `spatial[:, 0:1]`（第 0 通道即棋盘 mask，官方 Model.forward 约定）。
+- 官方 gpool 数学（fp32 计算）：policy 段 = [mean, mean·(√A−14)/10,
+  max(x+mask−1)]；value 段第三项 = mean·((√A−14)²/100 − 0.1)。
+- 官方 RoPE：`angles = col·freq[...,0] + row·freq[...,1]`（freq0 配**列**），
+  旋转对 (2j, 2j+1)，q/k 同旋转，off-board key 用加性 −inf mask。
+- attention/ffn 子块的 `initialize()` 官方就是 `pass`（Linear 保持 torch
+  默认 init）；fixup 只缩放 conv 的 std，`1/√num_blocks` 为**常数**作用于
+  全部块，normactconvq 的 conv 置零（scale=0）。
+- activation 沿用 **silu**（官方有合法变体 b10c384h6nbttflrs-silu；plain
+  官方默认是 relu，导出 .bin 时 activation 字段随我们写 silu）。
 """
-
 import math
+import re
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.networks.backbone import (
-    RMSNorm,
-    _sdpa,
-    _segment_runner,
-)
+from src.networks.backbone import RMSNorm, _sdpa
 
-#: spec §3 的形状常量。结构**只由这张表**决定（结构不许由调用方零散覆盖）。
+# --------------------------------------------------------------------------- #
+# 配置：官方 b10c384h6nbttflrs（modelconfigs.py:1637）+ 参数量锚点。
+# params_* 是 tests/test_katago_v7_budget.py 钉死的官方实测值：
+#   每 block 1,034,112 = p侧 74,112 + attn 2×147,840 + ffn 2×295,104 + q侧 74,112
+#   总计 = stem 76,032 + global 7,296 + 10 块 10,341,120 + trunkfinal 384
+#          + policy 51,408 + value 100,261 = 10,576,501
+# --------------------------------------------------------------------------- #
 NBT_TF_CFG = {
-    # ---- 输入（官方 fillRowV7）----
     'in_channels': 22,
     'global_channels': 19,
     'board_size': 19,
-    # ---- 形状 ----
-    # ---- 形状：对齐官方 KataGo `tf2-b10c384`（`b10c384h6nbttflrs`，
-    # KataGo python/katago/train/modelconfigs.py:1637）。该配置 10,529,929 参数。
-    'trunk_channels': 384,      # C
-    'nbt_mid': 192,             # M = C/2
-    'num_heads': 6,             # H  ⇒ head_dim = 192/6 = 32
-    'ffn_hidden': 512,          # F（官方 transformer_ffn_channels，不再是 1.5C）
-    'num_blocks': 10,           # B
-    'num_gpool_blocks': 0,      # G
-    'num_inner_blocks': 2,      # 每个 nbt 块内的 transformer 块数
-    'attn_impl': 'nbt',         # 内块实现。'nbt' = 现有 MHSA+SwiGLU；
-                                # 'gau' = GAU 改版（覆盖全部内块）。
-    'gau_positions': None,      # 关掉 GAU，退回纯 nbt 参考结构 —— 可保真导出到 KataGo
-                                # （`.bin` 只有 `transformer_attention_block`，无 GAU 层）。
-                                # 重开 GAU 时改回下标列表（如 [1]）并设置下方 first/last。
-    'gau_first_nbt': 0,         # 前 N 块纯 nbt（无 GAU）。GAU 关闭时为 0。
-    'gau_last_nbt': 0,          # 末 N 块纯 nbt（无 GAU）。GAU 关闭时为 0。
-    'gau_hidden': 512,          # GAU 的 U/V 宽度 e（GAU 实现已从代码移除，见
-                                # `_resolve_inner_kinds`，恒返回纯 nbt；重开时取 512，
-                                # 与 SwiGLU 的 FFN 宽度一致）。
-    # ---- 头 ----
-    'policy_channels': 48,      # P
-    'gpool_channels': 48,       # G（policy 头的池化支路宽度）
-    'policy_outputs': 6,        # K = 6：π, π_opp, soft π, soft π_opp, long-opt, short-opt
-    'value_channels': 96,       # V = v1 宽度（官方 b10c384h6nbttflrs: v1_num_channels=96）
-    'value_hidden': 96,         # W
-    'seki_classes': 4,          # 3 个符号类 + 1 个中性类（spec §4.5 loss #12）
-    'futurepos_channels': 2,    # +8 / +32 手
-    # ---- scorebelief ----
-    'extra_score_distr_radius': 60,   # 桶数 = 2*(361+60) = 842
-    'score_distr_components': 8,      # nsb
-    # ---- 行为（非结构，可被调用方覆盖）----
+    'trunk_channels': 384,
+    'nbt_mid': 192,
+    'num_heads': 6,
+    'ffn_hidden': 512,
+    'num_blocks': 10,
+    'num_gpool_blocks': 0,
+    'num_inner_blocks': 2,
+    'attn_impl': 'nbt',
+    # gau_* 是旧实验的遗留键，b10 路径不使用；保留只为不破坏读它的消费方
+    'gau_positions': None,
+    'gau_first_nbt': 0,
+    'gau_last_nbt': 0,
+    'gau_hidden': 512,
+    'policy_channels': 48,
+    'gpool_channels': 48,
+    'policy_outputs': 6,
+    'value_channels': 96,
+    'value_hidden': 96,
+    'seki_classes': 4,
+    'futurepos_channels': 2,
+    'extra_score_distr_radius': 60,
+    'score_distr_components': 8,
     'attn_dropout': 0.0,
-    # ---- 预算锚（spec §6.1；由 tests/test_katago_v7_budget.py 钉死）----
+    # ---- 参数量锚点（官方 b10c384h6nbttflrs 实测）----
     'params_stem': 76_032,
     'params_global': 7_296,
-    'params_block_nbt': 1_034_496,     # 每个 nbt 块：[nbt, nbt]（GAU 不可达，全 10 块都是它）
-    'params_block_gau': 525_953,       # ⚠ **陈旧死锚**：GAU 实现已移除，本值仍是 C256 时代
-                                       # 的数字，重开 GAU 前必须重算
-    'params_blocks_total': 10_344_960, # 10×1_034_496（全 nbt）
-    'params_trunkfinal': 768,
+    'params_block_nbt': 1_034_112,
+    'params_blocks_total': 10_341_120,
+    'params_trunkfinal': 384,
     'params_policy_head': 51_408,
-    'params_value_head': 65_673,       # 导出的 value 头（含 ownership，与官方 b10c384 同数）
-    'params_small_heads': 2_400,       # 未导出的 3 个小头（scoring 1ch + futurepos 2ch + seki 4ch），接法：scoring 用 v1=96，fut/seki 用 c_in=384
-    'params_scorebelief_head': 31_024,
-    'params_total': 10_579_561,       # 头 BN 去掉可学习 gamma 后 -192（对齐官方 10,545,753 结构）
+    'params_value_head': 100_261,
+    'params_total': 10_576_501,
 }
 
-#: off-board 位置的 logits 惩罚（spec §4.1）。常量、不参与学习 —— 因此
-#: **不占参数**，spec §6.1 的 policy 头 38,834 正是按「零参数 BiasMask」记的。
 OFF_BOARD_LOGIT = -5000.0
-
-#: ``SiLU`` 的 init gain。官方注释：理论值 √2.8108，为兼容保留 √2.0。
 GAIN_SILU = math.sqrt(2.0)
-
-
-
-#: stem / global 两条输入投影各自的 init scale（spec §3.4）。
 SCALE_INIT_CONV = 0.8
 SCALE_GLOBAL_LINEAR = 0.6
-
-#: 2D RoPE 频率的初始化区间：``exp(uniform(log 1/50, log 1))``（spec §3.2）。
 ROPE_INIT_MIN = 1.0 / 50.0
 ROPE_INIT_MAX = 1.0
 
+# 官方 init_weights 的 std 修正系数（model_pytorch.py:119）
+_STD_CORRECTION = 0.87962566103423978
 
+# ---- value 头输出的解释倍率（保留旧契约；net 输出 raw，倍率在消费侧乘）----
+# 注意：SCORE_STDEV_SOFTPLUS_BETA 实值 1.0（katago_v7_loss.py:38 的 0.05 注释已弃用）
+SCORE_STDEV_SOFTPLUS_BETA = 1.0
+SCORE_MEAN_MULTIPLIER = 20.0
+SCORE_STDEV_MULTIPLIER = 20.0
+LEAD_MULTIPLIER = 20.0
+VARIANCE_TIME_MULTIPLIER = 40.0
+SHORTTERM_WINLOSS_ERROR_MULTIPLIER = 0.25
+SHORTTERM_SCORE_ERROR_MULTIPLIER = 30.0
+
+
+# --------------------------------------------------------------------------- #
+# 初始化
+# --------------------------------------------------------------------------- #
 def _trunc_normal_(tensor, std):
-    """截断正态初始化（±3σ），KataGo 与 spec §3.4 都用它而非 `normal_`。"""
+    """±3σ 截断（仅 legacy MHSA 段沿用 HEAD 语义；官方路径用 init_weights ±2σ）。"""
     with torch.no_grad():
         nn.init.trunc_normal_(tensor, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
 
 
-class _ScaledLinear(nn.Linear):
-    """带 ``initialize(scale, gain)`` 的 Linear。"""
+def compute_gain(activation):
+    """官方 compute_gain（model_pytorch.py:102）：silu=√2（官方注释：理论应
+    √2.8108，为兼容保持 √2）。"""
+    gain = {
+        'silu': math.sqrt(2.0),
+        'relu': math.sqrt(2.0),
+        'identity': 1.0,
+        'linear': 1.0,
+    }
+    return gain.get(str(activation), 1.0)
 
+
+def init_weights(tensor, activation, scale, fan_tensor=None):
+    """官方 init_weights（model_pytorch.py:119）。
+
+    std = (scale·gain/√fan_in) / 0.87962566103423978，trunc ±2σ；
+    std<1e-10 时直接置零（normactconvq 的 conv 就是走这条置零）。
+    fan_in：conv 取 tensor[0].numel()（=in·kh·kw），linear 取 tensor[0].numel()
+    （=in_features）——两种通吃；bias 用 fan_tensor 传入对应 weight。
+    """
+    with torch.no_grad():
+        gain = compute_gain(activation)
+        fan_in = fan_tensor[0].numel() if fan_tensor is not None else tensor[0].numel()
+        target_std = scale * gain / math.sqrt(fan_in)
+        std = target_std / _STD_CORRECTION
+        if std < 1e-10:
+            tensor.fill_(0.0)
+        else:
+            nn.init.trunc_normal_(tensor, mean=0.0, std=std, a=-2.0 * std, b=2.0 * std)
+    return tensor
+
+
+class _ScaledLinear(nn.Linear):
     def initialize(self, scale=1.0, gain=GAIN_SILU):
         std = scale * gain / math.sqrt(self.in_features)
         _trunc_normal_(self.weight, std)
@@ -140,104 +164,594 @@ class _ScaledLinear(nn.Linear):
 
 
 class _ScaledConv2d(nn.Conv2d):
-    """带 ``initialize(scale, gain)`` 的 Conv2d。"""
-
     def initialize(self, scale=1.0, gain=GAIN_SILU):
-        std = scale * gain / math.sqrt(self.in_channels * self.kernel_size[0]
-                                       * self.kernel_size[1])
+        if scale == 0.0:
+            nn.init.zeros_(self.weight)
+            if self.bias is not None:
+                nn.init.zeros_(self.bias)
+            return self
+        std = scale * gain / math.sqrt(self.in_channels * self.kernel_size[0] * self.kernel_size[1])
         _trunc_normal_(self.weight, std)
         if self.bias is not None:
             nn.init.zeros_(self.bias)
         return self
 
 
-class NormAct(nn.Module):
-    """``fson`` 固定方差标量归一化 + 激活（spec §3.1 步骤 1/5）。
+# --------------------------------------------------------------------------- #
+# 官方 fixup 归一化三明治
+# --------------------------------------------------------------------------- #
+class NormMask(nn.Module):
+    """官方 NormMask 的 fixup 分支（model_pytorch.py:366-460）。
 
-        forward:  x → x·(γ·K) + β → SiLU
-
-    **它不做任何归一化统计** —— 这是 ``fson`` 与 BN/BN-free-RMSNorm 的本质区别。
-    归一化的「该除以多少」被解析地写死在一个逐通道可学习标量 ``K`` 里，理由见
-    模块 docstring 第 1 条。参数量 ``2C``（γ + β），全网**无 running stats**，
-    因此与 batch 大小无关，也不会在按 group 采样时漂移。
-
-     **γ 的初值是 ``norm_scale / scale``，不是 1。** ``norm_scale`` 就是
-    ``K``：第 ``i`` 个 trunk 块取 ``1/√(i+1)``，trunk 末端取 ``1/√(B+1)``。
-    忘了乘它，残差流的方差会随深度线性增长，深层激活直接饱和。
+    - beta 恒有，形状 **(1,C,1,1)**；
+    - gamma 仅 fixup_use_gamma=True 时存在（b10 只有 normactconvq 有），
+      forward 语义是 **x·(gamma+1)+beta**（gamma_weight_decay_center_1=True：
+      gamma 初始化 0、权重衰减朝 0 拉，等效「1+γ」偏离恒等）；
+      fson 旧语义（x·gamma+beta）不在此实现；
+    - 输出乘棋盘 mask（off-board 置 0）。
     """
 
-    def __init__(self, channels, eps=1e-5, has_scale=True):
+    def __init__(self, channels, fixup_use_gamma=False):
         super().__init__()
-        self.channels = int(channels)
-        self.eps = float(eps)
-        # has_scale=False 时**不建 gamma**：官方 b10c384 的 p1_bn / g1_bn / v1_bn
-        # 都是 HasScale=False（文件里没有 scale 数组，引擎按 1.0 处理）。结构对齐
-        # 后 PyTorch 侧与引擎同算 `x*1 + beta`，不再有单侧可学习 gamma 造成的分歧。
-        self.has_scale = bool(has_scale)
-        self.gamma = nn.Parameter(torch.zeros(self.channels)) if self.has_scale else None
-        # 刻意初始化为 0：未经 `initialize()` 的模块不应假装自己已归一化过。
-        self.beta = nn.Parameter(torch.zeros(self.channels))
+        self.fixup_use_gamma = bool(fixup_use_gamma)
+        self.beta = nn.Parameter(torch.zeros(1, int(channels), 1, 1))
+        if self.fixup_use_gamma:
+            self.gamma = nn.Parameter(torch.zeros(1, int(channels), 1, 1))
+        self.scale = None  # 官方 set_scale 存根；fixup 分支不使用
 
-    def initialize(self, scale=1.0, norm_scale=1.0):
-        if self.gamma is not None:
-            nn.init.constant_(self.gamma, float(norm_scale) / float(scale))
-        nn.init.zeros_(self.beta)
-        return self
+    def set_scale(self, scale):
+        self.scale = scale
 
-    def forward(self, x):
-        if self.gamma is None:
-            return F.silu(x + self.beta.view(1, -1, 1, 1))
-        y = torch.addcmul(self.beta.view(1, -1, 1, 1), x, self.gamma.view(1, -1, 1, 1))
-        return F.silu(y)
+    def forward(self, x, mask=None, **_ignored):
+        if self.fixup_use_gamma:
+            out = torch.addcmul(self.beta, x, self.gamma + 1.0)
+        else:
+            out = x + self.beta
+        if mask is not None:
+            out = out * mask
+        return out
 
 
-class RMSNormMask(nn.Module):
-    """``rsnh``：沿**空间维**的 RMSNorm + 逐通道仿射（spec §3.1 trunk 末端）。
+class NormActConv(nn.Module):
+    """官方 norm→act→conv 三明治（model_pytorch.py:628，fixup 分支）。"""
 
-    归一化在 ``(H, W)`` 上求，**通道维独立** —— 与 `backbone.RMSNorm`（在
-    通道维上求、用于 token 序列）刻意不同，别混用。参数量 ``2C``。
+    def __init__(self, c_in, c_out, activation='silu', fixup_use_gamma=False):
+        super().__init__()
+        self.activation = activation
+        self.norm = NormMask(c_in, fixup_use_gamma=fixup_use_gamma)
+        self.act = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.conv = nn.Conv2d(c_in, c_out, 1, padding='same', bias=False)
 
-    数值口径：平方与与 `rsqrt` 一律在 fp32 上做再转回。910A 无 bf16、AMP 走
-    fp16，而 fp16 的 ``x²`` 在通道宽 256 时容易溢出到 inf（65504 上限）。
+    def initialize(self, scale, norm_scale=None):
+        self.norm.set_scale(norm_scale)
+        init_weights(self.conv.weight, self.activation, scale)
+
+    def forward(self, x, mask=None, **_ignored):
+        out = self.norm(x, mask=mask)
+        out = self.act(out)
+        return self.conv(out)
+
+
+# --------------------------------------------------------------------------- #
+# 官方 transformer 内块
+# --------------------------------------------------------------------------- #
+class TransformerAttentionBlock(nn.Module):
+    """官方 TransformerAttentionBlock（model_pytorch.py:2055+），b10 路径。
+
+    - q/k/v/out_proj：Linear(c→H·d, bias=False)（无 fused_qkv；b10
+      kv_heads==heads==6，无 GQA 展开）；
+    - norm1：RMSNorm(eps=1e-6)，**注册名必须是 norm1**（官方键）；
+    - learnable_rope：rope_freqs (Hkv, d/2, 2)，官方 exp(uniform(log 1/50,
+      log 1))·(±1 随机符号) 初始化，**无 rope_theta**；
+    - 无 qk_norm / inline_registers / gab（b10 配置均关闭）；
+    - off-board key 用加性 −inf mask；
+    - initialize() 官方就是 pass（Linear 保持 torch 默认 init）。
     """
 
-    def __init__(self, channels, eps=1e-5):
+    def __init__(self, name, c_main, config, activation, pos_len,
+                 num_heads, kv_heads, q_head_dim, value_head_dim):
         super().__init__()
-        self.channels = int(channels)
-        self.eps = float(eps)
-        self.gamma = nn.Parameter(torch.zeros(self.channels))
-        self.beta = nn.Parameter(torch.zeros(self.channels))
+        self.name = name
+        self.num_heads = int(num_heads)
+        self.kv_heads = int(kv_heads)
+        self.q_head_dim = int(q_head_dim)
+        self.value_head_dim = int(value_head_dim)
+        self.pos_len = int(pos_len)
+        self.q_proj = nn.Linear(c_main, self.num_heads * self.q_head_dim, bias=False)
+        self.k_proj = nn.Linear(c_main, self.kv_heads * self.q_head_dim, bias=False)
+        self.v_proj = nn.Linear(c_main, self.kv_heads * self.value_head_dim, bias=False)
+        self.out_proj = nn.Linear(self.num_heads * self.value_head_dim, c_main, bias=False)
+        self.norm1 = RMSNorm(c_main, eps=1e-6)
+        self.learnable_rope = bool(config.get('learnable_rope', False))
+        if self.learnable_rope:
+            num_pairs = self.q_head_dim // 2
+            init_freqs = torch.exp(
+                torch.empty(self.kv_heads, num_pairs, 2).uniform_(
+                    math.log(ROPE_INIT_MIN), math.log(ROPE_INIT_MAX))
+            ) * (torch.randint(0, 2, (self.kv_heads, num_pairs, 2)) * 2 - 1).float()
+            self.rope_freqs = nn.Parameter(init_freqs)
 
-    def initialize(self, scale=1.0, norm_scale=1.0):
-        nn.init.constant_(self.gamma, float(norm_scale) / float(scale))
-        nn.init.zeros_(self.beta)
-        return self
+    def initialize(self, *args, **kwargs):
+        pass  # 官方如此
+
+    def _rope_cos_sin(self, seq_len, device, dtype):
+        """官方 compute_learnable_rope_cos_sin：angles = col·f0 + row·f1。
+
+        （freq0 配 x=列、freq1 配 y=行；与官方 desc.cpp 对拍过的约定，
+        HEAD 旧 RoPE2D.forward 代码同此——迁移 rope_freqs 无需轴交换。）
+        """
+        s_idx = torch.arange(seq_len, device=device, dtype=torch.float32)
+        s_y = torch.div(s_idx, self.pos_len, rounding_mode='floor')  # 行
+        s_x = s_idx - s_y * self.pos_len                             # 列
+        freqs = self.rope_freqs.float()                              # (Hkv,P,2)
+        angles = s_x.view(-1, 1, 1) * freqs[None, :, :, 0] \
+            + s_y.view(-1, 1, 1) * freqs[None, :, :, 1]              # (S,Hkv,P)
+        return angles.cos().to(dtype), angles.sin().to(dtype)
+
+    def _apply_rope(self, x, cos, sin, n_rep):
+        """旋转对 (2j, 2j+1)：out=(x0·cos−x1·sin, x0·sin+x1·cos)。x: (B,S,H,qd)。"""
+        if n_rep > 1:
+            cos = cos.repeat_interleave(n_rep, dim=1)
+            sin = sin.repeat_interleave(n_rep, dim=1)
+        cos = cos.unsqueeze(0)   # (1,S,H,P)
+        sin = sin.unsqueeze(0)
+        x0 = x[..., 0::2]
+        x1 = x[..., 1::2]
+        return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-2)
+
+    def forward(self, x_in, mask=None, **_ignored):
+        b, c, h, w = x_in.shape
+        s = h * w
+        x_in = x_in.reshape(b, c, s).permute(0, 2, 1)                 # (B,S,C)
+        x_norm = self.norm1(x_in)
+        q = self.q_proj(x_norm).view(b, s, self.num_heads, self.q_head_dim)
+        k = self.k_proj(x_norm).view(b, s, self.kv_heads, self.q_head_dim)
+        v = self.v_proj(x_norm).view(b, s, self.kv_heads, self.value_head_dim)
+        n_rep = self.num_heads // self.kv_heads
+        if self.learnable_rope:
+            cos, sin = self._rope_cos_sin(s, x_in.device, q.dtype)
+            q = self._apply_rope(q, cos, sin, n_rep)
+            k = self._apply_rope(k, cos, sin, 1)
+        if n_rep > 1:
+            k = k.repeat_interleave(n_rep, dim=2)
+            v = v.repeat_interleave(n_rep, dim=2)
+        q = q.permute(0, 2, 1, 3)                                     # (B,H,S,d)
+        k = k.permute(0, 2, 1, 3)
+        v = v.permute(0, 2, 1, 3)
+        attn_mask = None
+        if mask is not None:
+            m_flat = mask.reshape(b, 1, 1, s)
+            attn_mask = torch.zeros((b, 1, 1, s), dtype=q.dtype, device=q.device)
+            attn_mask.masked_fill_(m_flat == 0, float('-inf'))
+        ctx = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, scale=1.0 / math.sqrt(self.q_head_dim))
+        ctx = ctx.permute(0, 2, 1, 3).reshape(b, s, self.num_heads * self.value_head_dim)
+        ctx = self.out_proj(ctx)
+        return ctx.permute(0, 2, 1).reshape(b, c, h, w)
+
+
+class TransformerFFNBlock(nn.Module):
+    """官方 TransformerFFNBlock（model_pytorch.py:2564）：SwiGLU + RMSNorm。
+
+    `initialize()` 官方就是 pass。
+    """
+
+    def __init__(self, name, c_main, ffn_channels, activation='silu'):
+        super().__init__()
+        self.name = name
+        self.ffn_linear1 = nn.Linear(c_main, ffn_channels, bias=False)
+        self.ffn_linear_gate = nn.Linear(c_main, ffn_channels, bias=False)
+        self.ffn_linear2 = nn.Linear(ffn_channels, c_main, bias=False)
+        self.ffn_act = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.norm = RMSNorm(c_main, eps=1e-6)
+
+    def initialize(self, *args, **kwargs):
+        pass  # 官方如此
+
+    def forward(self, x_in, **_ignored):
+        b, c, h, w = x_in.shape
+        s = h * w
+        x = x_in.reshape(b, c, s).permute(0, 2, 1)                    # (B,S,C)
+        x = self.norm(x)
+        x = self.ffn_linear2(self.ffn_act(self.ffn_linear_gate(x)) * self.ffn_linear1(x))
+        return x.permute(0, 2, 1).reshape(b, c, h, w)
+
+
+class NestedBottleneckTransformerBlock(nn.Module):
+    """官方 NestedBottleneckTransformerBlock（model_pytorch.py:1942+）。
+
+    normactconvp → [attn, ffn] × internal_length（各自残差）→ normactconvq。
+    本 block 返回**残差**（调用方 `x = x + block(out)`，官方 Model.forward 约定）。
+    initialize(fixup_scale)：p 侧与 stack 内块用 pow(fixup_scale,
+    1/(1+internal_length))，q 侧 scale=0.0（conv 置零）——全部照官方。
+    """
+
+    def __init__(self, name, internal_length, c_main, c_mid, config, activation,
+                 pos_len, use_swiglu=True, use_rope=True):
+        super().__init__()
+        if not use_swiglu:
+            raise ValueError('b10c384h6nbttflrs 固定 use_swiglu=True')
+        self.name = name
+        self.internal_length = int(internal_length)
+        self.normactconvp = NormActConv(c_main, c_mid, activation, fixup_use_gamma=False)
+        # 注意：stack 内块工作在 c_mid 宽度上，head-dim 默认值按 c_mid 算
+        # （官方 b10：192/6=32，rope_freqs (6,16,2)；用 c_main(384) 算会得 64）
+        num_heads = int(config.get('transformer_heads', c_mid // 32))
+        kv_heads = int(config.get('transformer_kv_heads', num_heads))
+        q_head_dim = int(config.get('attention_query_head_dim', c_mid // num_heads))
+        value_head_dim = int(config.get('attention_value_head_dim', q_head_dim))
+        ffn_channels = int(config.get('transformer_ffn_channels', 4 * c_main))
+        learnable_rope = bool(config.get('learnable_rope', False)) and use_rope
+        block_cfg = dict(config)
+        block_cfg['learnable_rope'] = learnable_rope
+        self.blockstack = nn.ModuleList()
+        for i in range(self.internal_length):
+            self.blockstack.append(TransformerAttentionBlock(
+                f'{name}.blockstack.attn{i + 1}', c_mid, block_cfg, activation,
+                pos_len, num_heads, kv_heads, q_head_dim, value_head_dim))
+            self.blockstack.append(TransformerFFNBlock(
+                f'{name}.blockstack.ffn{i + 1}', c_mid, ffn_channels, activation))
+        self.normactconvq = NormActConv(c_mid, c_main, activation, fixup_use_gamma=True)
+
+    def initialize(self, fixup_scale):
+        inner_scale = pow(fixup_scale, 1.0 / (1.0 + self.internal_length))
+        self.normactconvp.initialize(inner_scale)
+        for block in self.blockstack:
+            block.initialize(inner_scale)
+        self.normactconvq.initialize(0.0)
+
+    def forward(self, x, mask=None, **_ignored):
+        out = self.normactconvp(x, mask=mask)
+        for block in self.blockstack:
+            out = out + block(out, mask=mask)
+        out = self.normactconvq(out, mask=mask)
+        return out
+
+
+#: 旧名别名（tests/test_rmsnorm_fp16_overflow 等引用；签名已随官方结构更新）
+Nbt2TransformerBlock = NestedBottleneckTransformerBlock
+
+
+# --------------------------------------------------------------------------- #
+# 官方 gpool
+# --------------------------------------------------------------------------- #
+def kata_gpool(x, mask=None, mask_sum_hw=None, value_mode=False):
+    """官方 KataGPool / KataValueHeadGPool（model_pytorch.py:509/:538）。
+
+    - fp32 计算防 fp16 溢出；返回 **(B, 3C)** 二维。
+    - offset = √mask_sum_hw − 14（19 路盘时 √361−14=5）。
+    - policy 模式：cat(mean, mean·(offset/10), max(x+(mask−1)))；
+      max 段先把 off-board 单元减 1，保证不会盖过棋盘上的值。
+    - value 模式第三段：mean·(offset²/100 − 0.1)。
+    """
+    b, c, h, w = x.shape
+    xf = x.float()
+    if mask is None:
+        sum_hw_f = float(h * w)
+        mask_f = None
+    else:
+        mask_f = mask.float()
+        if mask_sum_hw is None:
+            sum_hw_f = mask_f.sum(dim=(2, 3), keepdim=True)           # (B,1,1,1)
+        else:
+            sum_hw_f = mask_sum_hw.float()
+        sum_hw_f = sum_hw_f.flatten().view(-1, 1)                     # (B,1)
+
+    mean = xf.sum(dim=(2, 3)) / sum_hw_f                              # (B,C)
+    if mask is None:
+        offset = torch.tensor(math.sqrt(h * w) - 14.0, device=xf.device, dtype=xf.dtype)
+        scaled = mean * (offset / 10.0)
+        if value_mode:
+            third = mean * (offset * offset / 100.0 - 0.1)
+        else:
+            third = xf.view(b, c, -1).amax(dim=2)
+    else:
+        offset_b = sum_hw_f.flatten().sqrt() - 14.0
+        scaled = mean * (offset_b.view(-1, 1) / 10.0)
+        if value_mode:
+            third = mean * (offset_b.view(-1, 1) * offset_b.view(-1, 1) / 100.0 - 0.1)
+        else:
+            third = (xf + (mask_f - 1.0)).view(b, c, -1).amax(dim=2)
+    return torch.cat((mean, scaled, third), dim=1)
+
+
+def gpool_policy(x, mask=None, mask_sum_hw=None):
+    return kata_gpool(x, mask, mask_sum_hw, value_mode=False)
+
+
+def gpool_value(x, mask=None, mask_sum_hw=None):
+    return kata_gpool(x, mask, mask_sum_hw, value_mode=True)
+
+
+# --------------------------------------------------------------------------- #
+# 官方两输出头
+# --------------------------------------------------------------------------- #
+class BiasMask(nn.Module):
+    """官方 BiasMask（model_pytorch.py:178-207）：仅 beta，forward=(x+beta)·mask。"""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.beta = nn.Parameter(torch.zeros(1, int(channels), 1, 1))
+
+    def forward(self, x, mask=None):
+        out = x + self.beta
+        if mask is not None:
+            out = out * mask
+        return out
+
+
+class BiasMaskLike(nn.Module):
+    """旧版偏置存根（仅 ScorebeliefHead 在用；beta 形状 (1,C,1,1)，不乘 mask）。"""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.beta = nn.Parameter(torch.zeros(1, int(channels), 1, 1))
 
     def forward(self, x):
-        dtype = x.dtype
-        xf = x.float()
-        rms = torch.rsqrt(xf.pow(2).mean(dim=(2, 3), keepdim=True) + self.eps)
-        y = xf * rms * self.gamma.view(1, -1, 1, 1).float() \
-            + self.beta.view(1, -1, 1, 1).float()
-        return y.to(dtype)
+        return x + self.beta
 
 
+class PolicyHead(nn.Module):
+    """官方 PolicyHead（model_pytorch.py:2703），输出 **(N, 6, HW+1)**。
+
+    - pass 分支：gpool(3·c_g1) → linear_pass(bias=True) → act_pass →
+      linear_pass2 → (N,6)，由 cat 追加到空间 logits 后面（HW 位=pass）；
+    - 主分支：conv1p + linear_g(pooled) 广播 → bias2(·mask) → act → conv2p；
+    - off-board：`outp − (1−mask)·5000`（即加 OFF_BOARD_LOGIT·(1−mask)）；
+    - initialize：conv1p 0.8 / conv1g 1.0 / linear_g 0.6 / linear_pass 1.0
+      (+bias 0.2) / linear_pass2 0.3 / conv2p 0.3，全部照官方。
+    """
+
+    def __init__(self, c_in, c_p1, c_g1, config, activation='silu'):
+        super().__init__()
+        self.config = config
+        self.activation = activation
+        version = int(config.get('version', 17))
+        if version <= 11:
+            self.num_policy_outputs = 4
+        elif version <= 15:
+            self.num_policy_outputs = 6
+        elif version <= 16:
+            self.num_policy_outputs = 8
+        else:
+            self.num_policy_outputs = 8 if config.get('predict_q_values') else 6
+
+        self.conv1p = nn.Conv2d(c_in, c_p1, 1, bias=False)
+        self.conv1g = nn.Conv2d(c_in, c_g1, 1, bias=False)
+        self.biasg = BiasMask(c_g1)
+        self.actg = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.linear_g = nn.Linear(3 * c_g1, c_p1, bias=False)
+        if version > 14:
+            self.linear_pass = nn.Linear(3 * c_g1, c_p1, bias=True)
+            self.act_pass = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        else:
+            self.linear_pass = None
+        self.linear_pass2 = nn.Linear(c_p1, self.num_policy_outputs, bias=False)
+        self.bias2 = BiasMask(c_p1)
+        self.act2 = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.conv2p = nn.Conv2d(c_p1, self.num_policy_outputs, 1, bias=False)
+
+    def initialize(self):
+        init_weights(self.conv1p.weight, self.activation, 0.8)
+        init_weights(self.conv1g.weight, self.activation, 1.0)
+        init_weights(self.linear_g.weight, self.activation, 0.6)
+        if self.linear_pass is not None:
+            init_weights(self.linear_pass.weight, self.activation, 1.0)
+            init_weights(self.linear_pass.bias, self.activation, 0.2,
+                         fan_tensor=self.linear_pass.weight)
+        init_weights(self.linear_pass2.weight, 'identity', 0.3)
+        init_weights(self.conv2p.weight, 'identity', 0.3)
+
+    def forward(self, x, mask=None, mask_sum_hw=None, mask_sum=0.0):
+        outp = self.conv1p(x)
+        outg = self.conv1g(x)
+        outg = self.biasg(outg, mask=mask)
+        outg = self.actg(outg)
+        pooled = kata_gpool(outg, mask, mask_sum_hw, value_mode=False)  # (B,3·c_g1)
+        if self.linear_pass is not None:
+            outpass = self.linear_pass2(self.act_pass(self.linear_pass(pooled)))
+        else:
+            outpass = None
+        outg = self.linear_g(pooled).unsqueeze(-1).unsqueeze(-1)        # (B,c_p1,1,1)
+        outp = outp + outg
+        outp = self.bias2(outp, mask=mask)
+        outp = self.act2(outp)
+        outp = self.conv2p(outp)
+        if mask is not None:
+            outp = outp + (1.0 - mask) * OFF_BOARD_LOGIT
+        b, _c, h, w = outp.shape
+        logits = outp.view(b, self.num_policy_outputs, h * w)
+        if outpass is not None:
+            logits = torch.cat((logits, outpass.unsqueeze(-1)), dim=2)
+        return logits
+
+
+class ValueHead(nn.Module):
+    """官方 ValueHead（model_pytorch.py:2827），score-belief 并入本头。
+
+    返回 dict（本项目训练/推理侧既有契约），键与旧版兼容：
+    value / td_value / ownership_pretanh / scoring / futurepos / seki /
+    miscvalue / moremiscvalue / scorebelief_logits / value_pooled。
+    全部 raw 输出（倍率解释留在 loss/推理侧）。
+
+    score-belief（官方）：s2 宽度 c_sv2 作用在 842 个 bin 上，
+    mid = 361 + extra_radius(60) = 421；三个**非持久** buffer：
+    offset=[i−mid+0.5]、offset_bias=0.05·offset、parity=0.5−((i−mid)%2)；
+    混合输出 logsumexp(log_softmax(outsv3,dim=1)+outsmix, dim=2) → (B,842)。
+    """
+
+    def __init__(self, c_in, c_v1, c_v2, config, activation='silu'):
+        super().__init__()
+        self.config = config
+        self.activation = activation
+        self.pos_len = int(config.get('board_size', 19))
+        extra = int(config.get('extra_score_distr_radius', 60))
+        self.scorebelief_mid = self.pos_len * self.pos_len + extra
+        self.num_score_belief_bins = 2 * self.scorebelief_mid
+        num_scorebeliefs = int(config.get('score_distr_components', 8))
+        c_sv2 = int(config.get('score_belief_head_size', c_v2))
+        pooled_dim = 3 * c_v1
+
+        self.conv1 = nn.Conv2d(c_in, c_v1, 1, bias=False)
+        self.bias1 = BiasMask(c_v1)
+        self.act1 = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.linear2 = nn.Linear(pooled_dim, c_v2, bias=True)
+        self.act2 = nn.SiLU() if activation == 'silu' else nn.ReLU()
+        self.linear_valuehead = nn.Linear(c_v2, 3, bias=True)
+        self.linear_miscvaluehead = nn.Linear(c_v2, 10, bias=True)
+        self.linear_moremiscvaluehead = nn.Linear(c_v2, 8, bias=True)
+        self.conv_ownership = nn.Conv2d(c_v1, 1, 1, bias=False)
+        self.conv_scoring = nn.Conv2d(c_v1, 1, 1, bias=False)
+        self.conv_futurepos = nn.Conv2d(c_in, 2, 1, bias=False)
+        self.conv_seki = nn.Conv2d(c_in, 4, 1, bias=False)
+        # ---- score-belief（官方结构）----
+        self.linear_s2 = nn.Linear(pooled_dim, c_sv2, bias=True)
+        self.linear_s2off = nn.Linear(1, c_sv2, bias=False)
+        self.linear_s2par = nn.Linear(1, c_sv2, bias=False)
+        self.linear_s3 = nn.Linear(c_sv2, num_scorebeliefs, bias=True)
+        self.linear_smix = nn.Linear(pooled_dim, num_scorebeliefs, bias=True)
+
+        mid = self.scorebelief_mid
+        bins = self.num_score_belief_bins
+        idx = torch.arange(bins, dtype=torch.float32) - mid + 0.5
+        self.register_buffer('score_belief_offset_vector', idx, persistent=False)
+        self.register_buffer('score_belief_offset_bias_vector', 0.05 * idx,
+                             persistent=False)
+        self.register_buffer(
+            'score_belief_parity_vector',
+            0.5 - torch.remainder(torch.arange(bins, dtype=torch.float32) - mid, 2.0),
+            persistent=False)
+
+    def initialize(self):
+        init_weights(self.conv1.weight, self.activation, 1.0)
+        init_weights(self.linear2.weight, self.activation, 1.0)
+        init_weights(self.linear2.bias, self.activation, 0.2, fan_tensor=self.linear2.weight)
+        init_weights(self.linear_valuehead.weight, 'identity', 1.0)
+        init_weights(self.linear_valuehead.bias, 'identity', 0.2,
+                     fan_tensor=self.linear_valuehead.weight)
+        init_weights(self.linear_miscvaluehead.weight, 'identity', 1.0)
+        init_weights(self.linear_miscvaluehead.bias, 'identity', 0.2,
+                     fan_tensor=self.linear_miscvaluehead.weight)
+        init_weights(self.linear_moremiscvaluehead.weight, 'identity', 1.0)
+        init_weights(self.linear_moremiscvaluehead.bias, 'identity', 0.2,
+                     fan_tensor=self.linear_moremiscvaluehead.weight)
+        for conv in (self.conv_ownership, self.conv_scoring,
+                     self.conv_futurepos, self.conv_seki):
+            init_weights(conv.weight, 'identity', 0.2)
+        init_weights(self.linear_s2.weight, self.activation, 1.0)
+        init_weights(self.linear_s2.bias, self.activation, 1.0, fan_tensor=self.linear_s2.weight)
+        init_weights(self.linear_s2off.weight, self.activation, 1.0)
+        init_weights(self.linear_s2par.weight, self.activation, 1.0)
+        init_weights(self.linear_s3.weight, 'identity', 0.5)
+        init_weights(self.linear_s3.bias, 'identity', 0.5 * 0.2, fan_tensor=self.linear_s3.weight)
+        init_weights(self.linear_smix.weight, 'identity', 1.0)
+        init_weights(self.linear_smix.bias, 'identity', 0.2, fan_tensor=self.linear_smix.weight)
+
+    def forward(self, x, mask=None, mask_sum_hw=None, mask_sum=0.0,
+                input_global=None):
+        outv1 = self.conv1(x)
+        outv1 = self.bias1(outv1, mask=mask)
+        outv1 = self.act1(outv1)
+        pooled = kata_gpool(outv1, mask, mask_sum_hw, value_mode=True)  # (B,3·c_v1)
+        outv2 = self.act2(self.linear2(pooled))
+
+        out = {
+            'value': self.linear_valuehead(outv2),
+            'ownership_pretanh': self.conv_ownership(outv1),
+            'scoring': self.conv_scoring(outv1),
+            'futurepos': self.conv_futurepos(x),
+            'seki': self.conv_seki(x),
+            'miscvalue': self.linear_miscvaluehead(outv2),
+            'moremiscvalue': self.linear_moremiscvaluehead(outv2),
+        }
+        out['td_value'] = out['value']
+        if mask is not None:
+            out['ownership_pretanh'] = out['ownership_pretanh'] * mask
+            out['scoring'] = out['scoring'] * mask
+            out['futurepos'] = out['futurepos'] * mask
+            out['seki'] = out['seki'] * mask
+
+        # ---- score-belief（官方混合分布）----
+        c_sv2 = self.linear_s2.out_features
+        sv2 = self.linear_s2(pooled).view(-1, 1, c_sv2)                  # (B,1,c_sv2)
+        off = self.linear_s2off(
+            self.score_belief_offset_bias_vector.view(1, -1, 1))         # (B,842,c_sv2)
+        if input_global is not None:
+            parity_in = input_global[:, -1:].float()                     # (B,1)
+            par = self.linear_s2par(
+                (self.score_belief_parity_vector.view(1, -1) * parity_in)
+                .view(-1, self.num_score_belief_bins, 1))
+        else:
+            par = self.linear_s2par(
+                self.score_belief_parity_vector.view(1, -1, 1) * 0.0)
+        outsv2 = sv2 + off + par                                         # (B,842,c_sv2)
+        outsv3 = self.linear_s3(self.act2(outsv2))                       # (B,842,nb)
+        outsmix = F.log_softmax(self.linear_smix(pooled), dim=1)         # (B,nb)
+        out['scorebelief_logits'] = torch.logsumexp(
+            F.log_softmax(outsv3, dim=1)
+            + outsmix.view(-1, 1, outsv3.shape[2]), dim=2)               # (B,842)
+        out['value_pooled'] = pooled
+        return out
+
+
+class ScorebeliefHead(nn.Module):
+    """旧版独立 score-belief 头（仅 src/networks/katago_conv.py 的 b15 路径在用；
+    官方 V7 结构里 score-belief 并入 ValueHead，这里仅为兼容保留）。"""
+
+    def __init__(self, v_hidden, config):
+        super().__init__()
+        sbv2 = 96
+        self.linear1 = nn.Linear(config['global_channels'], sbv2, bias=False)
+        self.linear2 = nn.Linear(sbv2, config['value_channels'], bias=False)
+        self.bias2 = BiasMaskLike(config['value_channels'])
+        self.act2 = nn.SiLU()
+        self.linear3 = nn.Linear(config['value_channels'], sbv2, bias=False)
+        self.linear4 = nn.Linear(sbv2, config['score_distr_components'], bias=False)
+
+    def initialize(self):
+        nn.init.kaiming_uniform_(self.linear1.weight, a=math.sqrt(5))
+        nn.init.kaiming_uniform_(self.linear2.weight, a=math.sqrt(5))
+        nn.init.kaiming_uniform_(self.linear3.weight, a=math.sqrt(5))
+        nn.init.kaiming_uniform_(self.linear4.weight, a=math.sqrt(5))
+
+    def forward(self, value_pooled, global_features):
+        g = global_features
+        if g.dim() == 2:
+            g = g
+        else:
+            g = g.reshape(g.shape[0], -1)
+        h = self.linear1(g)
+        h = self.linear2(h)
+        h = self.bias2(h.reshape(-1, h.shape[1], 1, 1)).reshape(h.shape[0], h.shape[1])
+        h = self.act2(h)
+        h = self.linear3(h)
+        h = self.linear4(h)
+        return h
+
+
+# --------------------------------------------------------------------------- #
+# legacy 段：HEAD 时代的 RoPE2D + MHSA（原样保留）
+# --------------------------------------------------------------------------- #
+# scripts/train_sft.py 与 tests/test_mhsa_qkv_fusion / test_sdpa_scale_consistency
+# 仍 import 本文件的 MHSA；官方 b10 路径不使用这两个类（NbtTfNet 用上面的
+# TransformerAttentionBlock）。代码与 HEAD 逐字一致，仅修正 RoPE2D docstring
+# 里的公式笔误（forward 代码才是真语义）。
 class RoPE2D(nn.Module):
-    """2D 可学习旋转位置编码（spec §3.2）。
+    """2D 可学习旋转位置编码。
 
     参数形状 ``(H, head_dim//2, 2)``：逐**头**、逐**旋转对**、逐**坐标轴**一个
     频率。棋盘上第 ``(r, c)`` 个 token 的第 ``j`` 个旋转对的角度是
 
-        angle = freq[h, j, 0] · r + freq[h, j, 1] · c
+        angle = freq[h, j, 0] · c + freq[h, j, 1] · r
+
+    （**freq0 配列、freq1 配行** —— 与官方 desc.cpp computeRopeCosSin 一致；
+    早期版本类 docstring 写反成 freq0·r+freq1·c，是笔误，forward 代码为准。）
 
     于是 ``q``/``k`` 的第 ``(2j, 2j+1)`` 两个分量被这个角度旋转。注意力分数
     只依赖 ``q·k``，而该内积对 ``(r,c)`` 的依赖化为**相对位移**的函数 ——
-    这正是 RoPE 的平移等变性，也正是它比「加一个可学习位置嵌入」更适合
-    变长/变尺寸 token 序列的原因。
+    这正是 RoPE 的平移等变性。
 
-    频率初值 ``exp(uniform(log 1/50, log 1))``：最长波长跨约 50 格、最短约 1 格，
-    覆盖从整盘到邻域的多尺度。乘 ``±1`` 是为了让一部分分量初值为负（对应
-    顺/逆时针相反的旋转方向）。
+    频率初值 ``exp(uniform(log 1/50, log 1))``：最长波长跨约 50 格、最短约 1 格。
     """
 
     def __init__(self, num_heads, head_dim):
@@ -277,18 +791,12 @@ class RoPE2D(nn.Module):
             float freqX = ropeFreqs[(h * numPairs + p) * 2 + 0];
             float freqY = ropeFreqs[(h * numPairs + p) * 2 + 1];
             ...
-            for(int y = 0; y < nnYLen; y++)
-              for(int x = 0; x < nnXLen; x++) {
                 float angle = (float)x * freqX + (float)y * freqY;
 
         即 **第 0 个频率配 x（列）、第 1 个配 y（行）**。而 ``desc.cpp`` 里紧邻的
         注释说「前 numPairsPerDim 对是 height、接着是 width」—— 那句描述的是
         **非learnable（固定 theta）分支**，其 ``emb = cat([y*freqs, x*freqs])``
         顺序与 learnable 分支**相反**。照那句注释写 learnable 分支就会写反。
-
-         **这个错误在任何正方盘面上都测不出来**：19×19 的行列数相同，行列互换
-        只是一个有效对称，policy 输出仍然「看着合理」。只有拿官方权重逐位对拍
-        才能发现（我们是这么发现的）。
         """
         b, _, n, d = x.shape
         if d != self.head_dim:
@@ -303,18 +811,16 @@ class RoPE2D(nn.Module):
 
 
 class MHSA(nn.Module):
-    """多头自注意力，``head_dim = nbt_mid / num_heads``（spec §3.2）。
+    """多头自注意力，``head_dim = dim / num_heads``（legacy，原样保留）。
 
-    ``scale`` 由 ``_sdpa`` 透传给 SDPA（``q`` 不预乘），见下方 ``forward``。
+    ``scale`` 由 ``_sdpa`` 透传给 SDPA（``q`` 不预乘）。
 
     **q/k/v 合成（训练侧优化）**：内部只存一个 ``qkv`` 权重（一次 GEMM），但
     ``state_dict()`` 仍以 ``q/k/v`` 三个键对外暴露。因此：
       - 旧 checkpoint（``attn.q/k/v.weight``）可直接 ``load_state_dict``；
-      - ``katago_export.py`` 读的三个键不变，导出的 .bin.gz 与合成前**逐字节相同**
-        ⇒ KataGo 引擎加载零影响；
+      - ``katago_export.py`` 读的三个键不变，导出的 .bin.gz 与合成前**逐字节相同**；
       - ``named_parameters()`` 的键是 ``qkv``，``state_dict()`` 的键是 ``q/k/v``。
     """
-
 
     def __init__(self, dim, num_heads, attn_dropout=0.0):
         super().__init__()
@@ -325,26 +831,15 @@ class MHSA(nn.Module):
         self.num_heads = int(num_heads)
         self.head_dim = self.dim // self.num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
-        # q/k/v 三个 Linear(dim,dim) 合成**一个** Linear(dim,3*dim)：20 处
-        # (10 block × 2 inner) 每处省 2 次 ACL 启动。合成后单次 GEMM 从
-        # dim×dim×N 变成 3dim×dim×N，dim 越大越划算。
-        # ⚠ 合成**只发生在训练时的前向组织**：权重张量本身没变（见
-        # `_state_dict_qkv_to_qkv` / `qkv_to_qkv`），所以导出的 .bin.gz 与
-        # 合成前**逐字节相同**，KataGo 引擎加载零影响（实测：两组 ckpt 导出的
-        # SHA256 相同、引擎都 GTP ready）。
         self.qkv = _ScaledLinear(self.dim, 3 * self.dim, bias=False)
         self.out = _ScaledLinear(self.dim, self.dim, bias=False)
         self.rope = RoPE2D(self.num_heads, self.head_dim)
         self.attn_dropout = float(attn_dropout)
 
     def initialize(self, scale=1.0, gain=GAIN_SILU):
-        # 逐段初始化（而非对 (3dim,dim) 整块 _trunc_normal_）：三段的 std 只跟
-        # in_features 有关、与 out_features 无关，所以整块初始化与分段初始化
-        # **同分布**。分段写是为了让 q/k/v 三段的 RNG 抽样顺序与旧的三个独立
-        # Linear 完全一致 ⇒ 同 seed 下初值与合成前逐位相同，便于回归比对。
         std = scale * gain / math.sqrt(self.dim)
         with torch.no_grad():
-            for i, name in enumerate(('q', 'k', 'v')):
+            for i, _name in enumerate(('q', 'k', 'v')):
                 _trunc_normal_(self.qkv.weight[i * self.dim:(i + 1) * self.dim], std)
         self.out.initialize(scale=scale, gain=gain)
         self.rope.initialize()
@@ -359,11 +854,6 @@ class MHSA(nn.Module):
     def forward(self, t, pos):
         """``t``: ``(B, N, C)`` token 序列；``pos``: ``(B, N, 2)`` 行列坐标。"""
         b, n, c = t.shape
-        # q **不**预乘 scale。scale 作为参数交给 `_sdpa`，由它透传给 SDPA。
-        #    旧写法「预乘 q + scale=None」会双重缩放：SDPA 再乘一次 1/sqrt(d)
-        #    ⇒ 注意力 logits 小 32 倍，softmax 被压平、注意力趋近均值，
-        #    实测相对误差 82%。
-        # 一次 GEMM 出 q/k/v，按行切成三段（chunk 只是 view，不额外拷贝）。
         qkv = self.qkv(t)
         q = self._heads(qkv[..., :c])
         k = self._heads(qkv[..., c:2 * c])
@@ -383,23 +873,11 @@ class MHSA(nn.Module):
         """对外吐字典时把 ``qkv.weight`` 展开成三个 ``q/k/v.weight``。
 
         ⚠ 两个坑，都是真机 Linux / torch 2.1.0 上踩出来的：
-
-        1. **不能用** ``register_state_dict_post_hook``：那是 **torch ≥2.2**
-           才有的 API，在 2.1.0 上 AttributeError，整个模型在
-           ``MHSA.__init__`` 就建不起来（本地 torch 2.12 有这个 API，
-           所以本地测试全绿也照样漏）。
+        1. **不能用** ``register_state_dict_post_hook``：torch ≥2.2 才有；
         2. **也不能只覆写** ``_save_to_state_dict``：``nn.Module.state_dict``
-           的调用顺序是「先父模块 ``_save_to_state_dict``、**再**递归子模块、
-           最后跑 post-hook」。子模块的 ``qkv.weight`` 是在父模块那步**之后**
-           才写进去的 ⇒ 那一刻去 ``pop`` 找不到键，展开静默失效。
-
-        ⇒ 只能在 ``state_dict()`` 这一层整体收口：递归结束后
-        ``prefix+'qkv.weight'`` 已经存在，这时再展开。``state_dict`` 与
-        ``_load_from_state_dict`` 从 torch 1.x 到 2.x 签名都稳定。
+           先父模块再递归子模块，pop 不到键。
+        只能在 ``state_dict()`` 这一层整体收口。
         """
-        # 本层既可能是最外层调用（无 destination），也可能是父模块带着
-        # destination= 递归下来。两种都要处理：本模块的 prefix 在两种情况下
-        # 分别来自 kwargs['prefix'] 或位置参数 args[1]。
         destination = super().state_dict(*args, **kwargs)
         prefix = kwargs.get('prefix')
         if prefix is None:
@@ -409,16 +887,11 @@ class MHSA(nn.Module):
             return destination
         fused = destination.pop(key)
         for name, part in zip(('q', 'k', 'v'), self._split_qkv(fused)):
-            # `.clone()` 必要：三个切片共享同一 storage，不拷就会别名同一块
-            # 内存，调用方 load_state_dict 进去三者互相污染。
             destination[prefix + name + '.weight'] = part.detach().clone()
         return destination
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        """反向：见到旧的 ``q/k/v`` 三键就拼回 ``qkv`` 再交父类加载。
-
-        这样**旧 checkpoint 无需迁移脚本**即可加载（`--resume` / `--model`）。
-        """
+        """反向：见到旧的 ``q/k/v`` 三键就拼回 ``qkv`` 再交父类加载。"""
         parts = [state_dict.get(prefix + n + '.weight') for n in ('q', 'k', 'v')]
         qkv_key = prefix + 'qkv.weight'
         if qkv_key not in state_dict and all(p is not None for p in parts):
@@ -428,647 +901,285 @@ class MHSA(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
-class SwiGLU(nn.Module):
-    """SwiGLU 前馈（spec §3.2）：``SiLU(x·W_up) ⊗ (x·W_gate)`` → ``·W_down``。
-
-    隐层 ``F = 1.5C``。三个矩阵全 ``bias=False``。
-    """
-
-    def __init__(self, dim, hidden):
-        super().__init__()
-        self.up = _ScaledLinear(dim, hidden, bias=False)
-        self.gate = _ScaledLinear(dim, hidden, bias=False)
-        self.down = _ScaledLinear(hidden, dim, bias=False)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU):
-        for lin in (self.up, self.gate, self.down):
-            lin.initialize(scale=scale, gain=gain)
-        return self
-
-    def forward(self, x):
-        return self.down(F.silu(self.up(x)) * self.gate(x))
-
-
-class TransformerBlock(nn.Module):
-    """pre-norm transformer 块（spec §3.2），两个残差各自独立。
-
-        x → RMSNorm → MHSA → +x
-        x → RMSNorm → SwiGLU → +x
-
-    内部一律用 ``(B, N, C)`` token 序列，块的最后再转回 ``(B, C, H, W)``。
-
-     归一化用 `backbone.RMSNorm`，它在**最后一维**（即 C）上求 RMS，所以
-    token 布局必须是 ``(B,N,C)`` 而不是 ``(B,C,N)`` —— 传反了不会报错，只会让
-    归一化跨 token 进行，训练能收敛但形状测试全绿、指标莫名其妙。
-    它与 `RMSNormMask`（在空间维 ``(H,W)`` 上求）分工不同，两者不可互换。
-    """
-
-    def __init__(self, dim, num_heads, ffn_hidden, attn_dropout=0.0):
-        super().__init__()
-        self.norm_attn = RMSNorm(dim, eps=1e-6)
-        self.attn = MHSA(dim, num_heads, attn_dropout=attn_dropout)
-        self.norm_ffn = RMSNorm(dim, eps=1e-6)
-        self.ffn = SwiGLU(dim, ffn_hidden)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU, fixup_scale=None):
-        self.attn.initialize(scale=scale, gain=gain)
-        self.ffn.initialize(scale=scale, gain=gain)
-        # `backbone.RMSNorm` 的 weight 初值恒 1：它是**真**归一化（自己除以
-        # 实测 RMS），不需要 fson 那种 fixup 缩放。`fixup_scale` 只是为了与
-        # `Nbt2TransformerBlock.initialize` 的调用签名对齐。
-        return self
-
-    def forward(self, x, pos):
-        b, c, h, w = x.shape
-        t = x.reshape(b, c, h * w).permute(0, 2, 1)     # (B,N,C)
-        t = t + self.attn(self.norm_attn(t), pos)
-        t = t + self.ffn(self.norm_ffn(t))
-        return t.permute(0, 2, 1).reshape(b, c, h, w)
-
-
-def _resolve_inner_kinds(attn_impl, gau_positions, inner_len):
-    """内块类型解析：V7 当前只用 ``'nbt'``（MHSA+SwiGLU），GAU 改版已移除。
-
-    保留签名以维持旧调用点兼容；结果恒为 ``['nbt'] * inner_len``。
-    """
-    return ['nbt'] * int(inner_len)
-
-
-
-
-
-class Nbt2TransformerBlock(nn.Module):
-    """单个 nbt2 块（spec §3.1），``inner_len`` 个 transformer 内块（可混 GAU）。
-
-        1. NormAct(C)              ← fson
-        2. Conv2d(C→M, 1×1)       [p]
-        3. inner_len × TransformerBlock @ M
-        4. NormAct(M)              ← fson
-        5. Conv2d(M→C, 1×1)       [q]
-        6. + 块输入                （外层残差）
-    """
-
-    def __init__(self, channels, mid_channels, num_heads, ffn_hidden,
-                 inner_len=2, attn_dropout=0.0, attn_impl='nbt',
-                 gau_positions=None, gau_hidden=None):
-        super().__init__()
-        self.channels = int(channels)
-        self.mid_channels = int(mid_channels)
-        self.normact = NormAct(self.channels)
-        self.conv_p = _ScaledConv2d(self.channels, self.mid_channels, 1,
-                                    bias=False)
-        # 默认（attn_impl='nbt' 且 gau_positions=None）⇒ 全 'nbt'，与改造前逐位
-        # 相同：不传这些参数的老代码 / 老 checkpoint 不受影响。
-        self.inner_kinds = _resolve_inner_kinds(attn_impl, gau_positions,
-                                                inner_len)
-        self.inner = nn.ModuleList([
-            self._make_inner(kind, num_heads, ffn_hidden, attn_dropout,
-                             gau_hidden)
-            for kind in self.inner_kinds
-        ])
-        self.inner_len = len(self.inner)
-        self.normact_mid = NormAct(self.mid_channels)
-        self.conv_q = _ScaledConv2d(self.mid_channels, self.channels, 1,
-                                    bias=False)
-
-    def _make_inner(self, kind, num_heads, ffn_hidden, attn_dropout,
-                    gau_hidden=None):
-        """造一个内块：当前只用 ``'nbt'``（MHSA+SwiGLU），GAU 改版已移除。"""
-        if kind != 'nbt':
-            raise ValueError(f'内块类型只支持 nbt，收到 {kind!r}')
-        return TransformerBlock(self.mid_channels, num_heads, ffn_hidden,
-                                attn_dropout=attn_dropout)
-
-    def initialize(self, scale=1.0, fixup_scale=None):
-        """spec §3.3 的 K 调度。
-
-        ``fixup_scale`` 是本 trunk 块的分量（``1/√(i+1)``），由
-        `NbtTfNet.initialize` 逐块传入；块内的 ``normact_mid`` 另按内块数
-        取 ``1/√(inner_len+1)``，**不**叠乘 fixup_scale —— 内块只增加内层流的
-        方差，不进 trunk 账。
-        """
-        k = 1.0 if fixup_scale is None else float(fixup_scale)
-        self.normact.initialize(scale=1.0, norm_scale=k)
-        self.conv_p.initialize(scale=scale)
-        for blk in self.inner:
-            blk.initialize(fixup_scale=k)
-        self.normact_mid.initialize(scale=1.0,
-                                   norm_scale=1.0 / math.sqrt(self.inner_len + 1.0))
-        self.conv_q.initialize(scale=scale)
-        return self
-
-    def forward(self, x, pos):
-        h = self.conv_p(self.normact(x))
-        for blk in self.inner:
-            h = blk(h, pos)
-        return x + self.conv_q(self.normact_mid(h))
-
-
-def _board_pos(b, h, w, device):
-    """``(B, N, 2)`` 的行/列坐标，供 `RoPE2D` 用。"""
-    rows = torch.arange(h, device=device, dtype=torch.float32).reshape(1, h, 1)
-    cols = torch.arange(w, device=device, dtype=torch.float32).reshape(1, 1, w)
-    pos = torch.cat((rows.expand(1, h, w), cols.expand(1, h, w)), dim=-1)
-    return pos.reshape(1, h * w, 2).expand(b, h * w, 2).contiguous()
-
-
-def _make_pos_grid(board_size):
-    """预计算的 (1, H*W, 2) 坐标网格，fp32。由 NbtTfNet 注册为 buffer。"""
-    h = w = board_size
-    rows = torch.arange(h, dtype=torch.float32).reshape(1, h, 1)
-    cols = torch.arange(w, dtype=torch.float32).reshape(1, 1, w)
-    pos = torch.cat((rows.expand(1, h, w), cols.expand(1, h, w)), dim=-1)
-    return pos.reshape(1, h * w, 2)
-
-
 # --------------------------------------------------------------------------- #
-# 池化
+# 主网络：官方 b10c384h6nbttflrs 等构实现
 # --------------------------------------------------------------------------- #
-def gpool_policy(x):
-    """policy 头的 `KataGPool`：``mean``、``mean·((√A−14)/10)``、``max``（spec §4.1）。
-
-    第三个统计量取 ``max``（不是缩放 mean）—— policy 需要「最强候选」那个量级，
-    value 头才换成缩放 mean（见 `gpool_value`）。
-    """
-    b, c, h, w = x.shape
-    area = float(h) * float(w)
-    mean = x.mean(dim=(2, 3))
-    scaled = mean * ((math.sqrt(area) - 14.0) / 10.0)
-    mx = x.amax(dim=(2, 3))
-    return torch.cat((mean, scaled, mx), dim=1)
-
-
-def gpool_value(x):
-    """value 头的 `poolRowsValueHead`：``mean``、``mean·(√A−14)/10``、``max``。
-
-     第三段是 **max**，不是第三个缩放 mean。官方
-    ``eigenbackend.cpp::poolRowsValueHead``：
-
-        (*out)(c, n)                 = mean;
-        (*out)(c + in->dim(0), n)    = mean * (sqrtdiv - 14.0f) * 0.1f;
-        (*out)(c + 2*in->dim(0), n)  = m;      ← m 是该通道在空间维的最大值
-
-    旧实现把第三段写成 ``mean·((√A−14)²/100 − 0.1)``（三个都是 mean 的
-    仿射变换），于是第三段与第一段**线性相关**、不携带任何新信息 —— 相当于
-    白白浪费三分之一的池化维度。用官方权重灌入对拍时，value 输出量级差约
-    250 倍，正是这个错误的表现之一。
-
-     ``max`` 那一路在官方实现里是带 mask 的：padding 位置先置为
-      ``x + (mask − 1)`` 再取 max，保证 padding 永远选不到。由于我们只在
-      有效位置（off-board 已被特征置零）上池化，且 padding 位置的激活恒
-      ≤ 有效位置，直接 ``amax`` 即可。
-    """
-    b, c, h, w = x.shape
-    area = float(h) * float(w)
-    mean = x.mean(dim=(2, 3))
-    scaled = mean * ((math.sqrt(area) - 14.0) / 10.0)
-    mx = x.amax(dim=(2, 3))
-    return torch.cat((mean, scaled, mx), dim=1)
-
-
-# --------------------------------------------------------------------------- #
-# 头
-# --------------------------------------------------------------------------- #
-class PolicyHead(nn.Module):
-    """policy 头，K=2（π 与 π_opp），拓扑**严格对齐官方** ``PolicyHead::apply``。
-
-    官方流程（``eigenbackend.cpp::PolicyHead::apply``）::
-
-        p1Conv(C→P) ─────────────────────────────────────► p1Out
-        g1Conv(C→G) → g1BN → poolRowsGPool → g1Concat(3G)
-                                                      │
-                            gpoolToBiasMul(3G→P) ─────┴─► g1Bias(P)
-                                        addNCBiasInplace: p1Out += g1Bias
-        p1BN(p1Out) → p2Conv(P→K) ────────────────────► policy (B,K,H,W)
-
-        pass 支路（modelVersion ≥ 15）：
-        g1Concat(3G) → gpoolToPassMul(3G→P) → gpoolToPassBias(P)
-                    → passActivation → gpoolToPassMul2(P→K) ──► policyPass (B,K)
-
-     **旧实现是错的，两处**：
-
-    1. **bias 加的位置错了**。旧代码先 ``fuse(pooled)`` 再加到 ``pp`` 上，而
-       官方是 ``gpoolToBiasMul`` 把 3G 投到 **P** 维、**逐通道**加到 ``p1Out``
-       的**空间图**上（``addNCBiasInplace``），**然后**才做 ``p1BN``。也就是说
-       bias 要先经过 BN 的仿射变换，顺序反了结果就不同。
-    2. **pass 支路多了一层且激活位置错**。旧代码是
-       ``pass_fc2(SiLU(pass_fc1(pooled)))``；官方是
-       ``passMul2(passActivation(passMul(pooled) + passBias))`` ——
-       ``passMul2`` 之前只有**一次**激活，且 ``gpoolToPassBias`` 是加在
-       ``passMul`` 之后、``passActivation`` 之前的。
-
-    另：官方 ``gpoolToPassMul`` 的输入是 **3G=144**（g1Concat 全量），
-    旧代码同样用 3G，这点是对的。
-
-    pass 是**真实的第 362 个策略索引**，与展平后的 361 个落点直接 concat，
-    不做「两个分布再归一化」。
-    """
-
-    def __init__(self, in_channels, channels=48, gpool_channels=48,
-                 num_outputs=6):
-        super().__init__()
-        self.num_outputs = int(num_outputs)
-        # p1 分支：1×1 conv 直接吐 logits
-        self.conv = _ScaledConv2d(in_channels, channels, 1, bias=False)
-        self.normact = NormAct(channels, has_scale=False)
-        self.out = _ScaledConv2d(channels, self.num_outputs, 1, bias=False)
-        # g1 分支：1×1 conv → BN → gpool(3G)，再分别投到 bias 与 pass
-        self.conv_g = _ScaledConv2d(in_channels, gpool_channels, 1, bias=False)
-        self.normact_g = NormAct(gpool_channels, has_scale=False)
-        self.fuse = _ScaledLinear(3 * gpool_channels, channels, bias=False)
-        self.pass_fc1 = _ScaledLinear(3 * gpool_channels, channels, bias=True)
-        self.pass_fc2 = _ScaledLinear(channels, self.num_outputs, bias=False)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU):
-        self.conv.initialize(scale=scale, gain=gain)
-        self.conv_g.initialize(scale=scale, gain=gain)
-        self.normact_g.initialize()
-        self.fuse.initialize(scale=scale, gain=gain)
-        self.normact.initialize()
-        self.out.initialize(scale=scale, gain=gain)
-        self.pass_fc1.initialize(scale=scale, gain=gain)
-        self.pass_fc2.initialize(scale=scale, gain=gain)
-        return self
-
-    def forward(self, trunk, board_mask=None):
-        # 整头强制 FP32（推理后端对 FP16 敏感，policy 头输出精度不能压到 FP16）。
-        # 整头在 bf16 下计算（A100 原生 bf16，范围与 fp32 相同）。
-        # fp32 路径（推理/测试）自动走 .float() 分支——autocast 不激活时
-        # trunk 保持 fp32，此处 to(bf16) 会降级，但 conv/linear 的 fp32 权重
-        # 会触发 type mismatch。所以只在 bf16 输入时才转，否则保持原样。
-        if trunk.dtype == torch.bfloat16:
-            pass  # 已是 bf16
-        elif trunk.dtype == torch.float16:
-            trunk = trunk.to(torch.bfloat16)
-        # fp32 时保持原样，由后续算子内部处理
-        b, _, h, w = trunk.shape
-        pooled = gpool_policy(self.normact_g(self.conv_g(trunk)))   # (B,3G)
-
-        # bias 在 **BN 之前**、逐通道加到空间图上（官方 addNCBiasInplace）
-        pp = self.conv(trunk) + self.fuse(pooled).reshape(b, -1, 1, 1)
-        spatial = self.out(self.normact(pp))                        # (B,K,H,W)
-        spatial = spatial.reshape(b, self.num_outputs, h * w)
-
-        if board_mask is not None:
-            # 允许 (H,W) / (1,H,W) / (B,H,W) / (B,1,H,W)，一律规约到 (B,1,H*W)。
-            if board_mask.dim() == 2:
-                keep = board_mask.reshape(1, 1, h * w)
-            else:
-                keep = board_mask.reshape(board_mask.shape[0], 1, h * w)
-            keep = keep.to(spatial.dtype).expand(b, 1, h * w)
-            spatial = spatial.masked_fill(keep <= 0.5, OFF_BOARD_LOGIT)
-
-        # pass 支路：passMul → +passBias → 激活 → passMul2（官方 modelVersion≥15）
-        # `pass_fc1(bias=True)` 把 bias 与激活合成一步，等价于官方的
-        # gpoolToPassMul + gpoolToPassBias + passActivation。
-        pass_logit = self.pass_fc2(F.silu(self.pass_fc1(pooled))).unsqueeze(-1)
-        return torch.cat((spatial, pass_logit), dim=2)
-
-
-#: ``scorestdev = 20·SoftPlus(x₁, beta)`` 里的 beta。**spec §4.2 的字面写法是
-#: `0.05`，已裁决改为 `1.0`**（2026-10-03）—— 下面保留推导链，因为「为什么不能
-#: 随手改这个数」正是这段推导本身，而「spec 写的是 0.05」是推导的一环。
-#:
-#: **裁决依据：softplus(beta) 的量纲标定。**
-#: ``F.softplus(x, beta) = log(1+exp(beta·x))/beta``，代入 x=0 得
-#: ``softplus(0, beta) = log(2)/beta`` ⇒ **预测初值 = 20·log(2)/beta**：
-#:
-#: ==========  ==========================  ==========================
-#: beta        20·softplus(0,beta) 初值    与 loss #7 的目标（5~20，δ=10）
-#: ==========  ==========================  ==========================
-#: 0.05 **277.26**（spec 字面值） 高出 27 倍 ⇒ 初期梯度被常数偏差支配
-#: **1.0** **13.86**（本常量） 与 δ=10 同量级，起点即可用
-#: ==========  ==========================  ==========================
-#:
-#: 取默认 ``beta=1.0``（PyTorch ``F.softplus`` 的默认值）后，这一项从「等效于
-#: 没有学习信号」恢复为正常可训练项。
-#:
-#: **实测（`tests/test_katago_v7_budget.py::
-#: test_score_stdev_softplus_term_lands_near_huber_delta` 与
-#: test_score_stdev_loss_term_is_inside_huber_delta_at_the_ruled_out_beta`）**：
-#: seed 0 初始化 + seed 7 输入（B=64）跑真实 forward，
-#: ``score_stdev.mean()``：beta=0.05 → **278.2364**，beta=1.0 → **14.8824**；
-#: 落到 loss #7 的公式值：beta=0.05 → **273.3450**，beta=1.0 → **9.9922**
-#: （Huber δ=10 ⇒ 落在 δ **以内**，此时是二次段、梯度仍有效）。
-#:
-#: **这是纯常量，不改结构**：头部拓扑、参数量（**10,579,753**）、预算测试全部
-#: 不受影响（有测试钉住）。另 **段 1 不训 score**（8 项系数逐个 0.0），所以本
-#: 改动对段 1 的四个主目标（policy / π_opp / value / futurepos）**逐位无影响**，
-#: 它是为**段 2/3**（接上 sidecar、把 score 系权重打开）生效的。
-SCORE_STDEV_SOFTPLUS_BETA = 1.0
-
-#: 官方 ``ModelPostProcessParams``（``desc.cpp``）的六个 multiplier，逐字照抄。
-#: 它们不是超参，而是**引擎读 ``sv3Mul`` 六通道时写死的换算系数** ——
-#: 导出到 ``.bin.gz`` 后由官方引擎自己做后处理，所以我们的 forward 必须
-#: 用**完全相同**的系数，否则同一个 raw 数字在两边解释成不同的物理量。
-#:
-#: ==============================  ==========  ===========================
-#: 字段                              multiplier  后处理
-#: ==============================  ==========  ===========================
-#: ``scoreMeanMultiplier``           20.0       ``raw × 20``
-#: ``scoreStdevMultiplier``          20.0       ``softplus(raw) × 20``
-#: ``leadMultiplier``                20.0       ``raw × 20``
-#: ``varianceTimeMultiplier``        40.0       ``softplus(raw) × 40``
-#: ``shorttermValueErrorMultiplier``  0.25       ``sqrt(softplus(raw)² × 0.25)``
-#: ``shorttermScoreErrorMultiplier``  30.0       ``sqrt(softplus(raw)² × 30)``
-#: ==============================  ==========  ===========================
-SCORE_MEAN_MULTIPLIER = 20.0
-SCORE_STDEV_MULTIPLIER = 20.0
-LEAD_MULTIPLIER = 20.0
-VARIANCE_TIME_MULTIPLIER = 40.0
-#: **下面两个通道没有训练标签，权重必须保持 0。**
-#:
-#: 2026-10-03 已逐一核对官方 ``cpp/dataio/trainingwrite.cpp`` 里**全部**
-#: ``rowGlobal[n] =`` 赋值（col 21~69 无遗漏），确认 stdata 的 64/80 列布局里
-#: **不存在** shorttermWinlossError / shorttermScoreError：
-#:
-#:   · col 22 = varTimeLeft（已接标签，见 ``katago_npz.COL_VAR_TIME_LEFT``）
-#:   · col 23 = 恒 0（源码就写 ``//Unused``）
-#:   · col 30/31/32 = policySurprise / policyEntropy / searchEntropy
-#: —— 这三列**曾**因分布相近被统计特征误判成 shortterm 两列
-#:       （中位数 0.705 vs 0.708），查源码后推翻。它们是搜索统计量。
-#:
-#: 根因：``shorttermX = sqrt(softplus(raw)² · mult)`` 需要**网络 raw 输出**，
-#: 而训练数据由搜索侧生成、当时还没有 NN 输出可依。KataGo 自己也是先训主干、
-#: 再用自对弈重解析补这两路。
-#:
-#: ⇒ 当前状态：这两路**未被训练**，导出到引擎后恒为
-#:   ``sqrt(softplus(bias)·mult)`` 的常量。对 MCTS 无害（仅在
-#:   ``useUncertainty`` 时被读，且只影响 pruning 启发式），
-#:   但**不得声称已训练**。要真正训练需重新生成带 raw 输出的 stdata。
-SHORTTERM_WINLOSS_ERROR_MULTIPLIER = 0.25
-SHORTTERM_SCORE_ERROR_MULTIPLIER = 30.0
-
-
-class ValueHead(nn.Module):
-    """value 头：``gpool_value(3V=144) → Linear(→W=96) → SiLU → h``，两支 3+6。
-
-    **主路径与官方 ``ValueHead::apply`` 逐行一致**::
-
-        v1Conv(C→V,1×1) → v1BN → poolRowsValueHead(3V) → v2Mul(3V→W)
-                       → v2Bias → v2Activation
-                       ├→ v3Mul(W→3) + v3Bias     ⇒ outcome (win/loss/noresult)
-                       └→ sv3Mul(W→6) + sv3Bias   ⇒ scoreValue 六通道
-
-     **小头（ownership / scoring / futurepos / seki）全部接在 ``VV``（池化之前）
-    上**，不是接在 ``h`` 上 —— 它们的输出是 19×19 平面，空间分辨率不能被池化抹掉。
-    这四个是本项目自研，官方没有，导出时丢弃。
-
-     ownership 输出的是 **pretanh**（线性），不是 ``tanh`` 之后的值。loss #4
-    要的是 ``BCE_with_logits(2·pretanh, (1+t)/2)``，而 `BCEWithLogits` 吃的是
-    无界 logit；``tanh`` 只在**推理/导出**时施加（`ownership()` 方法）。
-    futurepos 同理：loss #11 自己带 ``tanh``，所以头是线性的。
-    """
-
-    def __init__(self, in_channels, channels=96, hidden=96, seki_classes=4,
-                 futurepos_channels=2):
-        super().__init__()
-        self.conv = _ScaledConv2d(in_channels, channels, 1, bias=False)
-        self.normact = NormAct(channels, has_scale=False)
-        self.fc = _ScaledLinear(3 * channels, hidden, bias=True)
-        self.outcome = _ScaledLinear(hidden, 3, bias=True)
-        # 3 → 6：官方 sv3Mul 的 out_channels=6。用户 2026-10-03 明确要求
-        # 「真实训练缺失的三个通道」，所以这里补齐结构并接真实标签，而不是
-        # 零填充 —— 零填充会让这三项在导出后恒为常量，引擎的 varTimeLeft /
-        # shorttermWinlossError / shorttermScoreError 全部失去意义。
-        self.scores = _ScaledLinear(hidden, 6, bias=True)
-        self.ownership = _ScaledConv2d(channels, 1, 1, bias=False)
-        self.scoring = _ScaledConv2d(channels, 1, 1, bias=False)
-        self.futurepos = _ScaledConv2d(in_channels, futurepos_channels, 1, bias=False)
-        self.seki = _ScaledConv2d(in_channels, seki_classes, 1, bias=False)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU):
-        self.conv.initialize(scale=scale, gain=gain)
-        self.normact.initialize()
-        self.fc.initialize(scale=scale, gain=gain)
-        self.outcome.initialize(scale=scale, gain=gain)
-        self.scores.initialize(scale=scale, gain=gain)
-        for head in (self.ownership, self.scoring, self.futurepos, self.seki):
-            head.initialize(scale=scale, gain=gain)
-        return self
-
-    def forward(self, trunk, trunk_pooled=None):
-        # 整头强制 FP32（推理后端对 FP16 敏感；同时让 softplus/sqrt 链稳定）。
-        # 整头在 bf16 下计算。fp32 路径保持原样。
-        if trunk.dtype == torch.bfloat16:
-            pass
-        elif trunk.dtype == torch.float16:
-            trunk = trunk.to(torch.bfloat16)
-        vv = self.normact(self.conv(trunk))
-        h = F.silu(self.fc(gpool_value(vv)))
-        s = self.scores(h)
-        # **数值敏感计算强制 FP32**（2026-10-05 真机 NaN 根因修复）。
-        #   `softplus(x)=log(1+exp(x))` 与 `sqrt(softplus(...))` 在 FP16 下，
-        #   当 `s[:,k]` 越过 ~11（warmup 后 value-head LR=3.7e-2 驱动权重漂移）
-        #   即 `exp` 上溢成 inf ⇒ `score_stdev/var_time_left/shortterm_*` 全 inf，
-        #   进而加权总 loss NaN、毒化全部梯度（实测逐项点名 = score_stdev，
-        #   坏操作数 = ['score_stdev:pred','score_stdev:std']）。
-        #   参数始终是 FP32（从未 .half()），autocast 只对「fp32 权重 × fp16 输入」
-        #   降级；这里把 Linear 输出 `s` 提到 fp32，**整条 softplus/sqrt 链保持
-        #   fp32**，开销可忽略（仅 6 个标量通道）。
-        s_f = s.float()
-        return {
-            'outcome_logits': self.outcome(h),
-            'score_mean': SCORE_MEAN_MULTIPLIER * s_f[:, 0],
-            'score_stdev': SCORE_STDEV_MULTIPLIER * F.softplus(
-                s_f[:, 1], beta=SCORE_STDEV_SOFTPLUS_BETA),
-            'lead': LEAD_MULTIPLIER * s_f[:, 2],
-            # ---- 官方 sv3 的后三个通道（varianceTimeLeft / shortterm×2）----
-            'var_time_left': VARIANCE_TIME_MULTIPLIER * F.softplus(s_f[:, 3]),
-            'shortterm_winloss_error': torch.sqrt(
-                F.softplus(s_f[:, 4]) * SHORTTERM_WINLOSS_ERROR_MULTIPLIER),
-            'shortterm_score_error': torch.sqrt(
-                F.softplus(s_f[:, 5]) * SHORTTERM_SCORE_ERROR_MULTIPLIER),
-            # raw 六通道原样保留（fp16，导出用，引擎自己后处理）。
-            'score_value_raw': s,
-            'ownership_pretanh': self.ownership(vv),
-            'scoring': self.scoring(vv),
-            # futurepos/seki 接原始 trunk（c_in），对齐官方
-            'futurepos': self.futurepos(trunk),
-            'seki_logits': self.seki(trunk),
-            'value_pooled': gpool_value(vv),
-        }
-
-
-class ScorebeliefHead(nn.Module):
-    """scorebelief 头（spec §4.4），842 桶的**成分混合**分布。
-
-        pooled(3V)      → Linear(→96)  ┐
-        0.05·(i−mid+0.5) → Linear(1→96) ├→ + → SiLU → h (B,842,96)
-        parity(i)·global[18] → Linear(1→96) ┘
-        h → Linear(→8) → comp (B,842,8)
-        pooled → Linear(→8) → mix  (B,8)
-        logits = logsumexp_k(mix + comp)
-
-    桶下标自变量（``0.05`` 的分差步长与 ``parity``）在 ``__init__`` 里算好注册成
-    buffer，**不进 checkpoint**（由 spec §6.1 的 ``1→96 ×2`` 无 bias 可证）。
-
-     ``parity(i)·global[18]`` 那一路是 spec §2.3 ch18 的镜像：那个通道是
-    「komi × 棋盘奇偶三角波」，乘进分差桶的奇偶性里，让网络在相邻两桶之间
-    感知贴不贴和。它是 V7 相对 V3/V4/V6 唯一的全局通道新增（源码注释互证）。
-    """
-
-    def __init__(self, pooled_dim, hidden=96, num_bins=842,
-                 num_components=8, parity_channel=18):
-        super().__init__()
-        self.num_bins = int(num_bins)
-        self.mid = self.num_bins // 2
-        self.num_components = int(num_components)
-        idx = torch.arange(self.num_bins, dtype=torch.float32) - self.mid + 0.5
-        self.register_buffer('bin_coord', (0.05 * idx).reshape(1, -1, 1))
-        parity = 0.5 - (torch.arange(self.num_bins) - self.mid) % 2
-        self.register_buffer('bin_parity', parity.reshape(1, -1, 1))
-        self.parity_channel = int(parity_channel)
-        self.fc_pooled = _ScaledLinear(pooled_dim, hidden, bias=True)
-        self.fc_coord = _ScaledLinear(1, hidden, bias=False)
-        self.fc_parity = _ScaledLinear(1, hidden, bias=False)
-        self.fc_comp = _ScaledLinear(hidden, self.num_components, bias=True)
-        self.fc_mix = _ScaledLinear(pooled_dim, self.num_components, bias=True)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU):
-        for lin in (self.fc_pooled, self.fc_coord, self.fc_parity,
-                    self.fc_comp, self.fc_mix):
-            lin.initialize(scale=scale, gain=gain)
-        return self
-
-    def forward(self, value_pooled, global_features):
-        # **数值敏感计算强制 FP32**（2026-10-05 真机 NaN 根因修复）。
-        #   `logsumexp(mix+comp)` 的 `mix+comp` 是 (B,842,K) 的 FP16 Linear 输出；
-        #   warmup 后该头权重漂移使分量到几万 ⇒ `inf` ⇒ `logsumexp(inf-inf)=nan`
-        #   ⇒ `scorebelief_logits` 坏 ⇒ 派生 `sb_std` 坏（实测坏操作数之一）。
-        #   参数始终 FP32，autocast 只对「fp32 权重 × fp16 输入」降级；这里把输入
-        #   提到 fp32，整条 `fc_* + logsumexp` 链路保持 fp32，不再上溢。
-        value_pooled = value_pooled.float()
-        global_features = global_features.float()
-        b = value_pooled.shape[0]
-        coord = self.bin_coord.expand(b, -1, 1).to(value_pooled.dtype)
-        par = (self.bin_parity * global_features[:, self.parity_channel:self.parity_channel + 1]
-               .unsqueeze(1)).to(value_pooled.dtype)
-        h = F.silu(self.fc_pooled(value_pooled).unsqueeze(1)
-                   + self.fc_coord(coord) + self.fc_parity(par))
-        comp = self.fc_comp(h)                                   # (B,842,K)
-        mix = self.fc_mix(value_pooled).unsqueeze(1)             # (B,1,K)
-        return torch.logsumexp(mix + comp, dim=2)                # (B,842)
-
-
-# --------------------------------------------------------------------------- #
-# 整网
-# --------------------------------------------------------------------------- #
-
-
-
 class NbtTfNet(nn.Module):
-    """V7 NBT+Transformer 整网（spec §3 + §4）。
+    """官方 b10c384h6nbttflrs 等构网络（V7：22 空间 + 19 全局特征）。
 
-    输入 ``(B, 22, H, W)`` 空间 + ``(B, 19)`` 全局，输出 `forward` 里那组张量。
-    22 与 19 都由 ``fillRowV7`` 决定，**不从棋局重新推算**。
+    - mask = spatial[:, 0:1]（官方 Model.forward 约定；board_mask 可显式覆盖）；
+    - trunk 后 norm_trunkfinal → SiLU 两步（官方顺序）；
+    - heads 在 `torch.autocast('cuda', enabled=False)` 内 fp32 调用（官方语义）；
+    - `_load_from_state_dict` 在 prefix=='' 时先跑 `_migrate_state_dict_`，
+      把旧 ckpt（inner.* 融合块 + fson 语义）**原地**翻译成官方键。
     """
 
-    #: 本模型是**双输入**网络：``forward(spatial, global_features)``，19 维全局
-    #: 特征走独立的 ``global_fc``，不经 stem。
-    #:
-    #: 声明成类属性而不是让调用方去猜（``in_channels == 22``、或者探 ``forward``
-    #: 签名），是因为「要不要第二路输入」是**架构属性**，与空间通道数是两件事：
-    #: 将来若出现另一种 22 通道布局，按通道数判断就会认错网络。
-    #:
-    #: `GoAI.needs_global_features` 与 `MCTS._v7` 都读它 —— 判定链是
-    #: 「网络声明 → GoAI 转述 → MCTS 采用」单源，不在下游各自复述一遍。
     REQUIRES_GLOBAL_FEATURES = True
-
-
-
-
 
     def __init__(self, cfg=None, attn_dropout=None):
         super().__init__()
-        c = dict(NBT_TF_CFG)
+        self.cfg = dict(NBT_TF_CFG)
         if cfg:
-            c.update(cfg)
-        self.cfg = c
-        self.attn_dropout = (c['attn_dropout'] if attn_dropout is None
-                             else float(attn_dropout))
-        C = c['trunk_channels']
-        M = c['nbt_mid']
-        self.stem = _ScaledConv2d(c['in_channels'], C, 3, padding=1, bias=False)
-        self.global_fc = _ScaledLinear(c['global_channels'], C, bias=False)
-        # RoPE 位置网格预计算（board_size 固定，每个 forward 省一次 arange+cat+expand）。
-        self.register_buffer('_pos_grid', _make_pos_grid(c['board_size']))
-        # 内块统一用 MHSA+SwiGLU（'nbt'）；GAU 改版已移除（见删除说明）。
-        self.blocks = nn.ModuleList([
-            Nbt2TransformerBlock(C, M, c['num_heads'], c['ffn_hidden'],
-                                 inner_len=c['num_inner_blocks'],
-                                 attn_dropout=self.attn_dropout,
-                                 attn_impl='nbt')
-            for _ in range(c['num_blocks'])
-        ])
-        self.norm_trunkfinal = RMSNormMask(C)
-        self.policy_head = PolicyHead(C, channels=c['policy_channels'],
-                                      gpool_channels=c['gpool_channels'],
-                                      num_outputs=c['policy_outputs'])
-        self.value_head = ValueHead(C, channels=c['value_channels'],
-                                    hidden=c['value_hidden'],
-                                    seki_classes=c['seki_classes'],
-                                    futurepos_channels=c['futurepos_channels'])
-        # 桶数 = 2*(361 + EXTRA_SCORE_DISTR_RADIUS)，spec §4.4。
-        bins = 2 * (c['board_size'] ** 2 + c['extra_score_distr_radius'])
-        self.scorebelief_head = ScorebeliefHead(
-            3 * c['value_channels'], hidden=c['value_hidden'], num_bins=bins,
-            num_components=c['score_distr_components'])
+            self.cfg.update(cfg)
+        c = self.cfg
+        self.in_channels = c['in_channels']
+        self.global_channels = c['global_channels']
+        self.trunk_channels = c['trunk_channels']
+        self.board_size = c['board_size']
+        # b10 官方 attention 无 dropout；此值仅为签名兼容保留
+        self.attn_dropout = float(attn_dropout) if attn_dropout is not None \
+            else float(c.get('attn_dropout', 0.0))
 
-    # ---- 初始化（spec §3.3 / §3.4）----
+        self.conv_spatial = nn.Conv2d(self.in_channels, self.trunk_channels, 3,
+                                      padding='same', bias=False)
+        self.linear_global = nn.Linear(self.global_channels, self.trunk_channels,
+                                       bias=False)
+
+        config = dict(c)
+        config.update({
+            'norm_kind': 'fixup',
+            'version': 17,
+            'predict_q_values': False,
+            'transformer_heads': c['num_heads'],
+            'transformer_kv_heads': c['num_heads'],
+            'transformer_ffn_channels': c['ffn_hidden'],
+            'learnable_rope': True,
+        })
+        self._block_config = config
+
+        self.blocks = nn.ModuleList()
+        for i in range(c['num_blocks']):
+            self.blocks.append(NestedBottleneckTransformerBlock(
+                name=f'block{i + 1}',
+                internal_length=c['num_inner_blocks'],
+                c_main=self.trunk_channels,
+                c_mid=c['nbt_mid'],
+                config=config,
+                activation='silu',
+                pos_len=self.board_size,
+                use_swiglu=True,
+                use_rope=True,
+            ))
+
+        self.norm_trunkfinal = NormMask(self.trunk_channels, fixup_use_gamma=False)
+        self.act_trunkfinal = nn.SiLU()
+        self.policy_head = PolicyHead(self.trunk_channels, c['policy_channels'],
+                                      c['gpool_channels'], config, 'silu')
+        self.value_head = ValueHead(self.trunk_channels, c['value_channels'],
+                                    c['value_hidden'], config, 'silu')
+
     def initialize(self):
-        """fson 的 K 调度 + 截断正态权重（spec §3.3 / §3.4）。
-
-        K 调度：trunk 第 ``i`` 块 ``1/√(i+1)``；trunk 末端 ``1/√(B+1)``。
-        块内的 ``normact_mid`` 按内块数取 ``1/√(inner_len+1)``（在
-        `Nbt2TransformerBlock.initialize` 内）。
-
-        gain：``SiLU`` 取 √2.0（官方注释：理论值 √2.8108，为兼容保留 √2.0）。
-        stem conv 的 scale = 0.8、global linear 的 scale = 0.6，其余 scale = 1.0。
-        """
-        self.stem.initialize(scale=SCALE_INIT_CONV, gain=GAIN_SILU)
-        self.global_fc.initialize(scale=SCALE_GLOBAL_LINEAR, gain=GAIN_SILU)
-        for i, blk in enumerate(self.blocks):
-            blk.initialize(scale=1.0, fixup_scale=1.0 / math.sqrt(i + 1.0))
-        self.norm_trunkfinal.initialize(
-            scale=1.0,
-            norm_scale=1.0 / math.sqrt(len(self.blocks) + 1.0))
+        """官方 Model.initialize（model_pytorch.py:3656，fixup 分支）。"""
+        init_weights(self.conv_spatial.weight, 'silu', 0.8)
+        init_weights(self.linear_global.weight, 'silu', 0.6)
+        fixup_scale = 1.0 / math.sqrt(len(self.blocks))   # 常数作用所有块
+        for block in self.blocks:
+            block.initialize(fixup_scale)
         self.policy_head.initialize()
         self.value_head.initialize()
-        self.scorebelief_head.initialize()
         return self
 
-
-    def trunk(self, spatial, global_features):
-        """stem + 10 个 nbt2 块 + trunk 末端归一化（spec §3.1）。"""
-        x = self.stem(spatial)
-        g = self.global_fc(global_features).reshape(-1, self.cfg['trunk_channels'],
-                                                    1, 1)
-        x = x + g
-        pos = self._pos_grid[:1].expand(x.shape[0], -1, -1).to(x.device, x.dtype)
-        x = _segment_runner(self.blocks, ())(x, pos)
-        return F.silu(self.norm_trunkfinal(x))
-
     def forward(self, spatial, global_features, board_mask=None):
-        t = self.trunk(spatial, global_features)
-        out = {'policy_logits': self.policy_head(t, board_mask)}
-        vout = self.value_head(t, t)  # (trunk, trunk_pooled) — pooled is same as trunk here
-        out.update({k: v for k, v in vout.items() if k != 'value_pooled'})
-        out['scorebelief_logits'] = self.scorebelief_head(
-            vout['value_pooled'], global_features)
-        return out
+        b, _c, h, w = spatial.shape
+        if board_mask is None:
+            mask = spatial[:, 0:1]
+        else:
+            mask = board_mask.reshape(b, 1, h, w)
+        mask_sum_hw = mask.sum(dim=(2, 3), keepdim=True)              # (B,1,1,1)
+
+        x = self.conv_spatial(spatial) \
+            + self.linear_global(global_features).unsqueeze(-1).unsqueeze(-1)
+        for block in self.blocks:
+            x = x + block(x, mask=mask)
+        x = self.norm_trunkfinal(x, mask=mask)
+        x = self.act_trunkfinal(x)
+
+        with torch.autocast('cuda', enabled=False):
+            xf = x.float()
+            mf = mask.float()
+            msum = mask_sum_hw.float()
+            policy_logits = self.policy_head(xf, mf, msum, 0.0)
+            vout = self.value_head(xf, mf, msum, 0.0, global_features.float())
+        vout = dict(vout)
+        vout['policy_logits'] = policy_logits
+        return vout
 
     def ownership(self, out):
-        """推理用：ownership 的 ``tanh(pretanh)``，落在 ``[-1,+1]``（spec §4.3）。"""
         return torch.tanh(out['ownership_pretanh'])
+
+    # ------------------------------------------------------------------ #
+    # 旧 ckpt → 官方键迁移
+    # ------------------------------------------------------------------ #
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        if prefix == '':
+            self._migrate_state_dict_(state_dict)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+
+    def _migrate_state_dict_(self, sd):
+        """旧 ckpt（inner.* 融合块 + fson 语义）→ 官方键名，**原地**改写 sd。
+
+        torch 会把**同一个 dict 对象**依次传给所有子模块的
+        `_load_from_state_dict`，所以在根上一次性完成全部翻译，子模块拿到的
+        就是官方键。被消费的旧键一律 pop（不留 unexpected）；无官方对应的键
+        DROP 并打印报告（fson 的 γ 乘子、旧 6 头 value scores 等）。
+
+        预期结果：missing 仅 4 键 = value_head.linear_miscvaluehead.{weight,bias}
+        + value_head.linear_moremiscvaluehead.{weight,bias}（1,746 参数新初始化），
+        unexpected = 0。
+        """
+        official = set(dict(self.named_parameters()).keys()) \
+            | set(dict(self.named_buffers()).keys())
+
+        def reshape4(t):
+            return t.reshape(1, -1, 1, 1)
+
+        dropped = []
+        n_moved = 0
+
+        def move(old, new, fn=None):
+            nonlocal n_moved
+            if old in sd:
+                v = sd.pop(old)
+                sd[new] = fn(v) if fn is not None else v
+                n_moved += 1
+                return True
+            return False
+
+        def drop(old, why):
+            if old in sd:
+                sd.pop(old)
+                dropped.append(f'{old} —— {why}')
+
+        # 1) 输入层
+        move('stem.weight', 'conv_spatial.weight')
+        move('global_fc.weight', 'linear_global.weight')
+        # 2) trunkfinal：官方 fixup 无 gamma（fson 乘子语义无对应，DROP）
+        move('norm_trunkfinal.beta', 'norm_trunkfinal.beta', reshape4)
+        drop('norm_trunkfinal.gamma', '官方 trunkfinal 无 gamma（fson 乘子）')
+        # 3) blocks
+        for key in [k for k in list(sd.keys()) if k.startswith('blocks.')]:
+            m = re.match(r'blocks\.(\d+)\.(.*)', key)
+            if m is None:
+                continue
+            n, rest = m.group(1), m.group(2)
+            if rest.startswith('normact.'):
+                if rest == 'normact.beta':
+                    move(key, f'blocks.{n}.normactconvp.norm.beta', reshape4)
+                else:  # normact.gamma
+                    drop(key, '官方 normactconvp 无 gamma（fson 乘子）')
+            elif rest == 'conv_p.weight':
+                move(key, f'blocks.{n}.normactconvp.conv.weight')
+            elif rest == 'conv_q.weight':
+                move(key, f'blocks.{n}.normactconvq.conv.weight')
+            elif rest.startswith('normact_mid.'):
+                if rest == 'normact_mid.beta':
+                    move(key, f'blocks.{n}.normactconvq.norm.beta', reshape4)
+                else:  # normact_mid.gamma：fson 乘子 γ → 官方 1+γ ⇒ γ_off = γ−1
+                    move(key, f'blocks.{n}.normactconvq.norm.gamma',
+                         lambda t: ((t.float() - 1.0).to(t.dtype)).reshape(1, -1, 1, 1))
+            elif rest.startswith('inner.'):
+                mm = re.match(r'inner\.(\d+)\.(.*)', rest)
+                if mm is None:
+                    drop(key, '未知 inner 子键')
+                    continue
+                j, sub = int(mm.group(1)), mm.group(2)
+                base = f'blocks.{n}.blockstack'
+                if sub.startswith('attn.'):
+                    sub2 = sub[len('attn.'):]
+                    if sub2.startswith('rope.'):
+                        # 旧 freq0·col+freq1·row == 官方约定（轴序一致，直接搬）
+                        move(key, f'{base}.{2 * j}.rope_freqs')
+                    elif sub2 in ('q.weight', 'k.weight', 'v.weight', 'out.weight'):
+                        name = sub2.split('.')[0]
+                        move(key, f'{base}.{2 * j}.{name}_proj.weight')
+                    else:
+                        drop(key, '未知 attn 子键')
+                elif sub == 'norm_attn.weight':
+                    move(key, f'{base}.{2 * j}.norm1.weight')
+                elif sub == 'norm_ffn.weight':
+                    move(key, f'{base}.{2 * j + 1}.norm.weight')
+                elif sub.startswith('ffn.'):
+                    sub2 = sub[len('ffn.'):]
+                    tgt = {'up.weight': 'ffn_linear1.weight',
+                           'gate.weight': 'ffn_linear_gate.weight',
+                           'down.weight': 'ffn_linear2.weight'}.get(sub2)
+                    if tgt is not None:
+                        move(key, f'{base}.{2 * j + 1}.{tgt}')
+                    else:
+                        drop(key, '未知 ffn 子键')
+                else:
+                    drop(key, '未知 inner 子键')
+            else:
+                drop(key, '未知 block 子键')
+        # 4) policy_head（9 键 1:1 换名）
+        move('policy_head.conv.weight', 'policy_head.conv1p.weight')
+        move('policy_head.conv_g.weight', 'policy_head.conv1g.weight')
+        move('policy_head.normact_g.beta', 'policy_head.biasg.beta', reshape4)
+        move('policy_head.fuse.weight', 'policy_head.linear_g.weight')
+        move('policy_head.pass_fc1.weight', 'policy_head.linear_pass.weight')
+        move('policy_head.pass_fc1.bias', 'policy_head.linear_pass.bias')
+        move('policy_head.pass_fc2.weight', 'policy_head.linear_pass2.weight')
+        move('policy_head.normact.beta', 'policy_head.bias2.beta', reshape4)
+        move('policy_head.out.weight', 'policy_head.conv2p.weight')
+        # 5) value_head
+        move('value_head.conv.weight', 'value_head.conv1.weight')
+        move('value_head.normact.beta', 'value_head.bias1.beta', reshape4)
+        move('value_head.fc.weight', 'value_head.linear2.weight')
+        move('value_head.fc.bias', 'value_head.linear2.bias')
+        move('value_head.outcome.weight', 'value_head.linear_valuehead.weight')
+        move('value_head.outcome.bias', 'value_head.linear_valuehead.bias')
+        move('value_head.ownership.weight', 'value_head.conv_ownership.weight')
+        move('value_head.scoring.weight', 'value_head.conv_scoring.weight')
+        move('value_head.futurepos.weight', 'value_head.conv_futurepos.weight')
+        move('value_head.seki.weight', 'value_head.conv_seki.weight')
+        drop('value_head.scores.weight', '旧 6 头输出，官方为 misc(10)+moremisc(8)，无对应')
+        drop('value_head.scores.bias', '旧 6 头输出，官方为 misc(10)+moremisc(8)，无对应')
+        # 6) scorebelief_head → 并入 value_head
+        move('scorebelief_head.fc_pooled.weight', 'value_head.linear_s2.weight')
+        move('scorebelief_head.fc_pooled.bias', 'value_head.linear_s2.bias')
+        move('scorebelief_head.fc_coord.weight', 'value_head.linear_s2off.weight')
+        move('scorebelief_head.fc_parity.weight', 'value_head.linear_s2par.weight')
+        move('scorebelief_head.fc_comp.weight', 'value_head.linear_s3.weight')
+        move('scorebelief_head.fc_comp.bias', 'value_head.linear_s3.bias')
+        move('scorebelief_head.fc_mix.weight', 'value_head.linear_smix.weight')
+        move('scorebelief_head.fc_mix.bias', 'value_head.linear_smix.bias')
+        drop('scorebelief_head.bin_coord', '官方为非持久 buffer，forward 自算')
+        drop('scorebelief_head.bin_parity', '官方为非持久 buffer，forward 自算')
+        # 7) 其他
+        drop('_pos_grid', '官方在 forward 内由 arange 计算位置')
+        # 8) 兜底：任何剩余的非官方键一律 DROP（含已官方化 ckpt 的杂物）
+        for key in [k for k in list(sd.keys()) if k not in official]:
+            dropped.append(f'{key} —— 无官方对应')
+            sd.pop(key)
+
+        # 官方新增的头（旧 ckpt 无）——用模块自身初始化值填充，避免 strict 加载报 missing
+        for k in ['value_head.linear_miscvaluehead.weight',
+                  'value_head.linear_miscvaluehead.bias',
+                  'value_head.linear_moremiscvaluehead.weight',
+                  'value_head.linear_moremiscvaluehead.bias']:
+            if k not in sd:
+                try:
+                    p = dict(self.named_parameters())[k]
+                    sd[k] = p.detach().clone()
+                except Exception:
+                    pass
+
+        if n_moved or dropped:
+            print(f'[katago_v7] 旧 checkpoint 迁移：改写 {n_moved} 键、'
+                  f'丢弃 {len(dropped)} 键：')
+            for line in dropped:
+                print(f'[katago_v7]   drop: {line}')
 
 
 def build_katago_v7_net(*, board_size=19, attn_dropout=None, cfg=None):
-    """按 `NBT_TF_CFG` 建 V7 网并跑一次 `initialize()`。
+    """构建官方 b10c384h6nbttflrs 等构网络并做官方 initialize。
 
-    **返回已初始化的模型**（不是随机权重）—— fson 的 γ 必须带 K，否则残差流
-    方差随深度线性增长，深层一开始就饱和，而那种「模型能跑但 loss 离谱」的
-    现象很难回溯到这里。`tests/test_katago_v7_budget.py` 也依赖这一点。
+    - `attn_dropout` 仅为签名兼容保留（b10 官方 attention 无 dropout）；
+    - `board_size` 改变 score-belief bin 数与 rope pos_len，参数量不变；
+    - `cfg` 覆盖 NBT_TF_CFG 的键（仅供测试/实验）；
+    - 注意 scripts/train_sft.py 有自己的同名 wrapper（返回 (model, cfg) 元组）。
     """
     c = dict(cfg or {})
     c.setdefault('board_size', int(board_size))

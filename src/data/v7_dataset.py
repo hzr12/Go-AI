@@ -454,7 +454,8 @@ def spatial_global(dataset, idxs, *, boards=None, rules_flags=0):
     「truth value is ambiguous」。逐局规则化要等 ``games.npz`` sidecar 的规则来源
     可靠之后再做（那时按 ``rules_flags`` 分组跑）。
     """
-    from src.data.feature_v7 import global_features_v7, spatial_channels_v7
+    from src.data.feature_v7 import global_features_v7
+    from src.data._feature_v7_ext import spatial_channels_v7
 
     idxs = np.asarray(idxs, dtype=np.int64)
     src = dataset.boards if boards is None else boards

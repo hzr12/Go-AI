@@ -51,11 +51,13 @@ from src.data.katago_bin import (  # noqa: E402
     BatchNormDesc,
     Block,
     ConvDesc,
+    GlobalPoolingResidualBlockDesc,
     MatBiasDesc,
     MatMulDesc,
     ModelDesc,
     NestedBottleneckDesc,
     PolicyHeadDesc,
+    ResidualBlockDesc,
     RMSNormDesc,
     TextFloat,
     TransformerAttentionDesc,
@@ -233,7 +235,97 @@ def _rope_freqs(freq: Any, num_heads: int, q_head_dim: int) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # trunk
 # --------------------------------------------------------------------------- #
+def _build_conv_trunk(sd: Dict[str, Any], cfg: Dict[str, Any]) -> TrunkDesc:
+    """``b15c192`` 的普通卷积 trunk（ordinary + gpool 块）。"""
+    C = int(cfg['trunk_channels'])
+    M = int(cfg['mid_channels'])
+    G = int(cfg['trunk_gpool_channels'])
+    NB = int(cfg['num_blocks'])
+    gpool_idx = set(int(i) for i in cfg['gpool_block_indices'])
+
+    blocks: List[Block] = []
+    for bi in range(NB):
+        pb = f'blocks.{bi}'
+        pre_bn = _bn(f'{pb}.normact1', C, None,
+                     _t(sd, f'{pb}.normact1.beta'), has_scale=False)
+        pre_act = ActivationDesc(name=f'{pb}.normact1.act',
+                                 activation=ACTIVATION_RELU)
+        mid_ch = M - G if bi in gpool_idx else M
+        # mid norm 的 PyTorch 前向是 x*(gamma+1)+beta。
+        mid_bn = _bn(f'{pb}.normact2', mid_ch,
+                     _f32(_t(sd, f'{pb}.normact2.gamma')) + 1.0,
+                     _t(sd, f'{pb}.normact2.beta'))
+        mid_act = ActivationDesc(name=f'{pb}.normact2.act',
+                                 activation=ACTIVATION_RELU)
+        final_conv = _conv(f'{pb}.conv2', _t(sd, f'{pb}.conv2.weight'))
+
+        if bi in gpool_idx:
+            blocks.append(Block(
+                kind='gpool_block',
+                desc=GlobalPoolingResidualBlockDesc(
+                    name=pb,
+                    pre_bn=pre_bn,
+                    pre_activation=pre_act,
+                    regular_conv=_conv(f'{pb}.conv1',
+                                       _t(sd, f'{pb}.conv1.weight')),
+                    gpool_conv=_conv(f'{pb}.conv1g',
+                                     _t(sd, f'{pb}.conv1g.weight')),
+                    gpool_bn=_bn(f'{pb}.normact_g', G, None,
+                                 _t(sd, f'{pb}.normact_g.beta'),
+                                 has_scale=False),
+                    gpool_activation=ActivationDesc(
+                        name=f'{pb}.normact_g.act', activation=ACTIVATION_RELU),
+                    gpool_to_bias_mul=_mm(f'{pb}.linear_g',
+                                          _t(sd, f'{pb}.linear_g.weight')),
+                    mid_bn=mid_bn,
+                    mid_activation=mid_act,
+                    final_conv=final_conv,
+                ),
+            ))
+        else:
+            blocks.append(Block(
+                kind='ordinary_block',
+                desc=ResidualBlockDesc(
+                    name=pb,
+                    pre_bn=pre_bn,
+                    pre_activation=pre_act,
+                    regular_conv=_conv(f'{pb}.conv1',
+                                       _t(sd, f'{pb}.conv1.weight')),
+                    mid_bn=mid_bn,
+                    mid_activation=mid_act,
+                    final_conv=final_conv,
+                ),
+            ))
+
+    unused_rmsnorm = RMSNormDesc(
+        name='unused_trunk_tip_rmsnorm', num_channels=0,
+        epsilon=TextFloat(1.0), spatial=False, cgroup_size=0,
+        gamma=np.zeros(0, np.float32), beta=np.zeros(0, np.float32))
+    return TrunkDesc(
+        name='model.trunk',
+        num_blocks=NB,
+        trunk_num_channels=C,
+        mid_num_channels=M,
+        regular_num_channels=M - G,
+        dilated_num_channels=G,
+        gpool_num_channels=G,
+        trunk_norm_kind=TRUNK_NORM_KIND_STANDARD,
+        trunk_options=(0, 0, 0, 0, 0),
+        initial_conv=_conv('model.stem', _t(sd, 'stem.weight')),
+        initial_matmul=_mm('model.linear_trunk', _t(sd, 'global_fc.weight')),
+        blocks=blocks,
+        trunk_tip_activation=ActivationDesc(
+            name='model.act_trunkfinal', activation=ACTIVATION_RELU),
+        trunk_tip_bn=_bn('model.trunkfinal', C, None,
+                         _t(sd, 'norm_trunkfinal.beta'), has_scale=False),
+        trunk_tip_rmsnorm=unused_rmsnorm,
+        sgf_metadata_encoder=None,
+    )
+
+
 def _build_trunk(sd: Dict[str, Any], cfg: Dict[str, Any]) -> TrunkDesc:
+    if cfg.get('arch') == 'conv':
+        return _build_conv_trunk(sd, cfg)
     C = int(cfg['trunk_channels'])
     M = int(cfg['nbt_mid'])
     H = int(cfg['num_heads'])
@@ -534,11 +626,24 @@ def _load_state_dict(path: str) -> Dict[str, Any]:
     return out
 
 
-def export_checkpoint(checkpoint: str, out_path: str, name: str = 'goai_v7') -> str:
-    from src.networks.katago_v7 import NBT_TF_CFG, build_katago_v7_net
+def export_checkpoint(checkpoint: str, out_path: str, name: str = 'goai_v7',
+                      arch: Optional[str] = None) -> str:
     sd = _load_state_dict(checkpoint)
+    if arch is None:
+        # b15c192 的识别键；NBT checkpoint 没有这个键。
+        arch = 'conv' if 'blocks.0.conv1.weight' in sd else 'nbt'
+    if arch == 'conv':
+        from src.networks.katago_conv import KATAGO_CONV_CFG, build_katago_conv_net
+        cfg = dict(KATAGO_CONV_CFG)
+        net = build_katago_conv_net()
+    elif arch == 'nbt':
+        from src.networks.katago_v7 import NBT_TF_CFG, build_katago_v7_net
+        cfg = dict(NBT_TF_CFG)
+        net = build_katago_v7_net()
+    else:
+        raise ExportError(f'未知 arch={arch!r}，只支持 nbt / conv')
+
     # 用真实模型实例校验结构一致（顺带暴露多余的键）
-    net = build_katago_v7_net()
     want = set(net.state_dict())
     have = set(sd)
     missing = sorted(want - have)
@@ -546,7 +651,6 @@ def export_checkpoint(checkpoint: str, out_path: str, name: str = 'goai_v7') -> 
         raise ExportError(
             f'checkpoint 缺 {len(missing)} 个张量，例如 {missing[:4]}。'
             f'导出前请确认 checkpoint 与当前网络结构一致。')
-    cfg = dict(NBT_TF_CFG)
     model = build_model_desc(sd, cfg, name=name)
     save_model_file(model, out_path)
     return out_path
