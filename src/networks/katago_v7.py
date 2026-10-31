@@ -665,6 +665,19 @@ class ValueHead(nn.Module):
             'moremiscvalue': self.linear_moremiscvaluehead(outv2),
         }
         out['td_value'] = out['value']
+        # ---- 项目输出契约（旧名别名 + misc 解释，loss/推理按这些键消费）----
+        # 官方 ValueHead 是 raw 输出；倍率解释沿用 HEAD 时代的约定：
+        # score_mean=20·misc[:,0]、score_stdev=20·softplus(misc[:,1],β=1)、
+        # lead=20·misc[:,2]、var_time_left=40·softplus(misc[:,3])。
+        # （常量见文件头部，与 src/data/katago_export.py 的导出注释一致。）
+        out['outcome_logits'] = out['value']          # loss #3 三分类 CE 消费
+        out['seki_logits'] = out['seki']              # 旧契约名（loss #10 消费）
+        sf = out['miscvalue'].float()
+        out['score_mean'] = SCORE_MEAN_MULTIPLIER * sf[:, 0]
+        out['score_stdev'] = SCORE_STDEV_MULTIPLIER * F.softplus(
+            sf[:, 1], beta=SCORE_STDEV_SOFTPLUS_BETA)
+        out['lead'] = LEAD_MULTIPLIER * sf[:, 2]
+        out['var_time_left'] = VARIANCE_TIME_MULTIPLIER * F.softplus(sf[:, 3])
         if mask is not None:
             out['ownership_pretanh'] = out['ownership_pretanh'] * mask
             out['scoring'] = out['scoring'] * mask
@@ -1064,6 +1077,9 @@ class NbtTfNet(nn.Module):
             if m is None:
                 continue
             n, rest = m.group(1), m.group(2)
+            # 官方布局键（新训练的 checkpoint）原样保留，不做任何翻译。
+            if rest.startswith(('blockstack.', 'normactconvp.', 'normactconvq.')):
+                continue
             if rest.startswith('normact.'):
                 if rest == 'normact.beta':
                     move(key, f'blocks.{n}.normactconvp.norm.beta', reshape4)

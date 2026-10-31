@@ -131,9 +131,9 @@ def test_policy_p2_conv_has_no_bias(desc, sd):
     assert desc.policy_head.p2_conv.weights.size == (
         2  # .bin 只写前 2 通道（policyOutChannels ∈ {2,4}，我们取 2）
         * NBT_TF_CFG['policy_channels'] * 1 * 1)
-    # 我们的 policy_head.out 必须真的是 bias-free
+    # 我们的 policy_head.conv2p 必须真的是 bias-free
     net = build_katago_v7_net()
-    assert net.policy_head.out.bias is None
+    assert net.policy_head.conv2p.bias is None
 
 
 # --------------------------------------------------------------------------- #
@@ -195,16 +195,20 @@ def test_rope_freqs_flatten_matches_official_layout(desc, sd):
     assert a.rope_freqs.size == H * (QD // 2) * 2
 
 
-def test_trunk_tip_rmsnorm_is_spatial(desc):
-    """trunk 末端是 **spatial** RMSNorm，eps=1e-6。
+def test_trunk_tip_is_identity_bn_with_beta(desc, sd):
+    """trunk 末端编码：identity BN（仅 beta）+ SiLU，rmsnorm 弃用。
 
-    官方权重实测 ``spatial=True``、``epsilon=1e-06``；文档也给出
-    「C,H,W 上的平方和约 138000」= ``384×361``。
+    norm_trunkfinal 是 fixup NormMask（forward = x + beta），不是真归一化
+    ⇒ 不能编码成 trunk_tip_rmsnorm（那会除 RMS）。官方 fixup 模型的
+    对应编码就是 mean=0/var=1/scale=1 的 BN + beta。
     """
-    rn = desc.trunk.trunk_tip_rmsnorm
-    assert rn.spatial is True
-    assert rn.epsilon.value == pytest.approx(1e-6)
-    assert rn.num_channels == NBT_TF_CFG['trunk_channels']
+    tip = desc.trunk.trunk_tip_bn
+    assert tip.has_scale is False and tip.has_bias is True
+    assert np.allclose(tip.mean, 0.0)
+    assert np.allclose(tip.variance, 1.0)
+    assert np.allclose(tip.bias, sd['norm_trunkfinal.beta'].numpy().ravel())
+    assert desc.trunk.trunk_tip_rmsnorm.num_channels == 0
+    assert desc.trunk.trunk_tip_activation.activation == 3  # SILU
 
 
 def test_activation_silu_is_3_not_1(desc):
@@ -250,7 +254,7 @@ def test_exported_param_count_is_model_minus_stripped_heads(desc):
     net = build_katago_v7_net()
     total = sum(p.numel() for p in net.parameters())
     got = kb.count_parameters(desc)
-    assert got == 10_545_753, f'导出参数 {got:,}，实测应为 10,545,753'
+    assert got == 10_541_529, f'导出参数 {got:,}，实测应为 10,541,529'
     assert got < total, '导出参数不应多于 V7 总数'
 
 
@@ -345,7 +349,11 @@ def test_batchnorm_is_identity_by_construction(desc):
     assert desc.policy_head.p1_bn.has_scale is False
     assert desc.policy_head.g1_bn.has_scale is False
     trunk_bn = desc.trunk.blocks[0].desc.pre_bn
-    assert trunk_bn.has_scale is True and trunk_bn.has_bias is True
+    # normactconvp 是 fixup 无 gamma ⇒ pre_bn 也是 has_scale=False；
+    # q 侧（post_bn）才有 scale（= gamma+1）。
+    assert trunk_bn.has_scale is False and trunk_bn.has_bias is True
+    post_bn = desc.trunk.blocks[0].desc.post_bn
+    assert post_bn.has_scale is True and post_bn.has_bias is True
 
 
 # --------------------------------------------------------------------------- #
@@ -369,7 +377,7 @@ def test_conv_weight_layout_survives_roundtrip(desc, sd, tmp_path):
     kb.save_model_file(desc, str(out))
     back = kb.parse_model(kb.maybe_gunzip(out.read_bytes()))
     got = back.trunk.initial_conv.to_torch_weight()
-    want = sd['stem.weight'].numpy()
+    want = sd['conv_spatial.weight'].numpy()
     assert np.allclose(got, want, atol=1e-6), 'stem conv 权重布局错了'
 
 
@@ -392,8 +400,9 @@ def test_matmul_weight_layout_survives_roundtrip(desc, sd, tmp_path):
     back = kb.parse_model(kb.maybe_gunzip(out.read_bytes()))
     m = back.value_head.sv3_mul
     got = m.weights.reshape(m.out_channels, m.in_channels)
-    assert np.allclose(got, sd['value_head.scores.weight'].numpy(), atol=1e-6), \
-        'sv3Mul 权重布局错了（应为 (out,in) 行主序）'
+    assert np.allclose(
+        got, sd['value_head.linear_miscvaluehead.weight'][:6].numpy(),
+        atol=1e-6), 'sv3Mul 权重布局错了（应为 (out,in) 行主序）'
 
 
 # --------------------------------------------------------------------------- #
@@ -425,16 +434,17 @@ def test_gau_checkpoint_rejected_with_clear_error():
 def test_missing_tensor_raises_export_error(sd, tmp_path):
     """缺张量必须报错，不许静默填 0。"""
     bad = dict(sd)
-    bad.pop('value_head.scores.weight')
+    bad.pop('value_head.linear_miscvaluehead.weight')
     with pytest.raises(kx.ExportError, match='缺少张量'):
         kx.build_model_desc(bad, dict(NBT_TF_CFG))
 
 
 def test_sv3_wrong_channel_count_raises_export_error(sd):
-    """sv3 不是 6 通道时报错 —— 这正是当初导出器拒��做的前置条件。"""
-    bad = {k: (v[:3] if k == 'value_head.scores.weight' else v)
+    """sv3 不足 6 通道时报错 —— 这正是当初导出器拒绝做的前置条件。"""
+    bad = {k: (v[:3] if k == 'value_head.linear_miscvaluehead.weight' else v)
            for k, v in sd.items()}
-    bad['value_head.scores.bias'] = sd['value_head.scores.bias'][:3]
+    bad['value_head.linear_miscvaluehead.bias'] = \
+        sd['value_head.linear_miscvaluehead.bias'][:3]
     with pytest.raises(kx.ExportError, match='6 通道'):
         kx.build_model_desc(bad, dict(NBT_TF_CFG))
 
@@ -442,9 +452,9 @@ def test_sv3_wrong_channel_count_raises_export_error(sd):
 def test_rope_shape_mismatch_raises_export_error(sd):
     """rope 形状不对时报错（官方会断言 ``ropeNumPairs == qHeadDim/2``）。"""
     bad = dict(sd)
-    bad['blocks.0.inner.0.attn.rope.freq'] = sd[
-        'blocks.0.inner.0.attn.rope.freq'][:, :4, :]
-    with pytest.raises(kx.ExportError, match='rope.freq'):
+    bad['blocks.0.blockstack.0.rope_freqs'] = sd[
+        'blocks.0.blockstack.0.rope_freqs'][:, :4, :]
+    with pytest.raises(kx.ExportError, match='rope_freqs'):
         kx.build_model_desc(bad, dict(NBT_TF_CFG))
 
 
@@ -465,4 +475,4 @@ def test_export_accepts_wrapped_state_dict(tmp_path):
     out = tmp_path / 'o.bin.gz'
     kx.export_checkpoint(str(p), str(out))
     back = kb.parse_model(kb.maybe_gunzip(out.read_bytes()))
-    assert kb.count_parameters(back) == 10_545_753
+    assert kb.count_parameters(back) == 10_541_529

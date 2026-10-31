@@ -103,18 +103,27 @@ def main():
     ap.add_argument('--batch', type=int, default=8)
     ap.add_argument('--steps', type=int, default=40)
     ap.add_argument('--lr', type=float, default=3e-4)
+    ap.add_argument('--arch', default='nbt', choices=['nbt', 'conv'],
+                    help='nbt=官方 b10c384h6nbttflrs（默认）| '
+                         'conv=官方 b15c192（SE/gpool ResNet）')
     ap.add_argument('--device', default='cpu')
     args = ap.parse_args()
 
-    from src.inference import _build_for_in_channels
     device = torch.device(args.device)
     torch.manual_seed(0)
 
     lb = load_rows(args.archive, args.network, args.files, args.rows)
     n = min(lb['_kept'], args.rows)
-    print(f'用 {n} 行训练，batch={args.batch}，steps={args.steps}', flush=True)
+    print(f'用 {n} 行训练，batch={args.batch}，steps={args.steps}，'
+          f'arch={args.arch}', flush=True)
 
-    model = _build_for_in_channels(22).to(device)
+    if args.arch == 'conv':
+        from src.networks.katago_conv import build_katago_conv_net
+        model = build_katago_conv_net()
+    else:
+        from src.inference import _build_for_in_channels
+        model = _build_for_in_channels(22)
+    model = model.to(device)
     model.train()
     print(f'模型参数量 {sum(p.numel() for p in model.parameters()):,}', flush=True)
     lossf = KataGoV7Loss().to(device)

@@ -257,6 +257,32 @@ def build_katago_v7_net(*, board_size=V7_BOARD_SIZE, attn_dropout=None,
     return model, cfg
 
 
+def build_net_by_arch(*, arch='nbt', board_size=V7_BOARD_SIZE,
+                      attn_dropout=None, **kw):
+    """按 `--arch` 建网，返回 `(model, cfg)`（均已跑 `initialize()`）。
+
+    - ``nbt``  = 官方 ``b10c384h6nbttflrs``（NBT+Transformer，10.58M，默认）
+    - ``conv`` = 官方 ``b15c192``（SE/gpool ResNet，9.95M，SE 模型）
+
+    两网共享同一套 22+19 特征与输出契约（policy (N,6,362)、scorebelief
+    (N,842) 等 10 键），损失与数据管道完全一致，可互换训练。
+    旧 CLI 归档值 ``resnet`` / ``convnext`` 仍被接受，一律等价 ``nbt``
+    （V7 接管建网后的兼容约定，见 :3596 的 `--arch`）。
+    """
+    arch = str(arch).lower()
+    if arch in ('resnet', 'convnext'):
+        arch = 'nbt'
+    if arch == 'conv':
+        from src.networks.katago_conv import KATAGO_CONV_CFG
+        from src.networks.katago_conv import build_katago_conv_net
+        model = build_katago_conv_net(board_size=int(board_size))
+        return model, dict(KATAGO_CONV_CFG)
+    if arch != 'nbt':
+        raise ValueError(f'未知架构 {arch!r}（可选 nbt | conv）')
+    return build_katago_v7_net(board_size=board_size,
+                               attn_dropout=attn_dropout, **kw)
+
+
 # ---- V7 的特征装配（纯 numpy，可在预取 worker 里跑）------------------------
 #
 # --------------------------------------------------------------------------- #
@@ -3593,9 +3619,12 @@ def main():
 
     ap.add_argument('--scaler-growth-interval', type=int, default=0,
                     help='连续多少个无溢出 step 后把缩放值翻倍')
-    ap.add_argument('--arch', default='resnet',
-                    choices=['resnet', 'convnext'],
-                    help='网络架构风格: resnet=传统 ResBlock (默认，兼容旧权重) | convnext=ConvNeXt 风格 (5x5 深度卷积 + LayerNorm + GELU)')
+    ap.add_argument('--arch', default='nbt',
+                    choices=['nbt', 'conv', 'resnet', 'convnext'],
+                    help='网络架构: nbt=官方b10c384h6nbttflrs（NBT+Transformer，'
+                        '默认）| conv=官方b15c192（SE/gpool ResNet，SE模型）。'
+                        '两网共享 22+19 特征与输出契约，可互换训练；'
+                        '旧值 resnet/convnext 仍被接受，等价 nbt')
     ap.add_argument('--export-onnx', type=int, default=0, choices=[0, 1],
                     help='训练结束后导出 ONNX 模型（用于 CPU 推理加速）(0=关闭, 1=开启)')
     ap.add_argument('--onnx-quantize', type=int, default=0, choices=[0, 1],
@@ -4061,25 +4090,27 @@ def main():
     # 单卡：不启用分布式采样器，训练循环直接对 train_idx 做本地 shuffle。
     # （原 `train_sampler = None` 是 DDP 移除后的残留，删于 2026-10-11。）
 
-# ------------------------------------------------------ 结构（唯一）----
-    # 训练结构**唯一** = V7（`NBT_TF_CFG`）。
-    # 旧结构 flag（--arch / --backbone-channels / --res-blocks / --policy-layers …
-    # 与下面这一整串）**全部归档：不参与建网**，仍被 argparse 接受只为旧 shell
-    # 不必改命令行（忽略而非报错，是这条约束的硬要求；运行日志里那句
-    # 「结构参数已归档」就是这里）。
+# ------------------------------------------------------ 结构 ----
+    # 训练结构 = V7 家族：nbt（b10c384h6nbttflrs，默认）或 conv（b15c192，
+    # SE 模型），由 `--arch` 选择（`build_net_by_arch` 路由）。两者共享
+    # 22+19 特征与输出契约，loss/数据管道一致。旧结构 flag
+    # （--backbone-channels / --res-blocks / --policy-layers …）仍归档：
+    # 不参与建网，被 argparse 接受只为旧 shell 不必改命令行。
     _v7_lossf = None
-    # ---- V7（22 通道 NBT+Transformer）------------------------------------
-    # 形状**只**由 `NBT_TF_CFG` 决定（in_channels=22 / global_channels=19 /
+    # ---- V7（22 通道，nbt=NBT+Transformer / conv=SE gpool ResNet）--------
+    # 形状**只**由 cfg 决定（in_channels=22 / global_channels=19 /
     # board_size=19），与 CLI 上那些已归档的结构旗无关。`--attention-dropout`
-    # 仍是行为参数，照旧透传（V7 的默认是 0.0）。
-    model, _eff_cfg = build_katago_v7_net(
+    # 仍是行为参数，照旧透传（两网的默认都是 0.0）。
+    model, _eff_cfg = build_net_by_arch(
+        arch=args.arch,
         board_size=V7_BOARD_SIZE,
         attn_dropout=args.attention_dropout,
     )
     _v7_lossf = build_v7_stage1_loss(
         action_size=args.board_size * args.board_size + 1).to(device)
-    # 启动前就把注意力显存算清楚（batch 3000 ⇒ 68.8 GB，真机实测 64 GB）
-    if is_main:
+    # 启动前就把注意力显存算清楚（batch 3000 ⇒ 68.8 GB，真机实测 64 GB）。
+    # 仅 nbt 有 MHSA；conv 网全卷积（激活显存小一个量级），无需该提示。
+    if is_main and args.arch == 'nbt':
         from src.networks.katago_v7 import MHSA as _MHSA
         _n_att = sum(1 for m in model.modules() if isinstance(m, _MHSA))
         v7_batch_memory_advice(
@@ -4088,18 +4119,21 @@ def main():
             tokens=V7_BOARD_SIZE * V7_BOARD_SIZE)
     model = model.to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    # V7 没有 `backbone` 子模块（`Nbt2TransformerBlock` 直接挂在 `blocks` 上），
-    # 主干参数量按「全网 − 三个头」算。
+    # 两个网都没有独立 `scorebelief_head` 子模块（官方把 score-belief 并进
+    # value_head），主干参数量按「全网 − policy/value 头」算。
+    _heads = [m for m in (getattr(model, 'policy_head', None),
+                          getattr(model, 'value_head', None),
+                          getattr(model, 'scorebelief_head', None))
+              if m is not None]
     _n_backbone = n_params - sum(
-        sum(p.numel() for p in m.parameters())
-        for m in (model.policy_head, model.value_head, model.scorebelief_head))
-    # 预算锚不在本表里（`NBT_TF_CFG` 带的是 stem/block/head 的**分项**锚，
+        sum(p.numel() for p in m.parameters()) for m in _heads)
+    # 预算锚不在本表里（cfg 带的是 stem/block/head 的**分项**锚，
     # 主干合计与全网合计由 tests/test_katago_v7_budget.py 钉），所以这里
     # 只打实测值并指向那个测试，不做「与锚不符」的判定 —— 否则每次都误报。
-    logger.info("[model] v7 NBT2+Transformer (%dch / %d 段 / %d 头 / %dch 空间"
+    logger.info("[model] v7 arch=%s (%dch / %d 段 / %d 头 / %dch 空间"
                 "+%dch 全局) 参数量=%.2fM（主干 %.2fM）"
                 " | 设备=%s（预算锚见 tests/test_katago_v7_budget.py）",
-                _eff_cfg['trunk_channels'], _eff_cfg['num_blocks'],
+                args.arch, _eff_cfg['trunk_channels'], _eff_cfg['num_blocks'],
                 _eff_cfg['num_heads'], V7_SPATIAL_CHANNELS, V7_GLOBAL_CHANNELS,
                 n_params / 1e6, _n_backbone / 1e6, device)
 

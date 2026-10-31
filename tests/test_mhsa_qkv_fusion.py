@@ -134,24 +134,30 @@ def test_state_dict_split_keys_are_not_aliased():
 
 
 def test_whole_net_param_count_and_key_count_unchanged():
-    """合成只是重排：参数量与 state_dict 键数都必须与合成前一致。"""
+    """官方结构重写后：全网不含 qkv；分离投影 q/k/v_proj 每块 2 内层 × 3 键。"""
     net = build_katago_v7_net()
     n = sum(p.numel() for p in net.parameters())
     assert n == NBT_TF_CFG['params_total'], '%d != %d' % (n, NBT_TF_CFG['params_total'])
 
     sd = net.state_dict()
-    # q/k/v 各 22 处 ⇒ 66 个键。合成前就是这个数，合成后不能变。
-    split = [k for k in sd
-             if any(k.endswith('.%s.weight' % nm) for nm in ('q', 'k', 'v'))]
-    assert len(split) == N_BLOCKS * INNER * 3, len(split)
     assert not [k for k in sd if 'qkv' in k], '对外不该出现 qkv 键'
+    split = [k for k in sd
+             if any(k.endswith('.%s_proj.weight' % nm) for nm in ('q', 'k', 'v'))]
+    assert len(split) == N_BLOCKS * INNER * 3, len(split)
 
 
 def test_named_parameters_exposes_qkv():
-    """``named_parameters()`` 必须是 ``qkv``（内部就只存这一个权重）。"""
+    """MHSA 模块内部 named_parameters() 是 qkv（融合存储）。
+
+    ⚠ 2026-10-31 官方结构重写后：trunk 用官方 TransformerAttentionBlock
+    （分离 q/k/v_proj），全网不再含 MHSA/qkv —— 这条只测 MHSA 模块本身，
+    并反向钉住「全网无 qkv」。
+    """
+    m = MHSA(DIM, HEADS)
+    keys = [n for n, _ in m.named_parameters() if 'qkv' in n]
+    assert len(keys) == 1, keys
     net = build_katago_v7_net()
-    keys = [n for n, _ in net.named_parameters() if 'qkv' in n]
-    assert len(keys) == N_BLOCKS * INNER, len(keys)
+    assert not [n for n, _ in net.named_parameters() if 'qkv' in n]
 
 
 # --------------------------------------------------------------------------- #
@@ -203,39 +209,39 @@ def test_works_without_torch22_state_dict_post_hook():
 def test_state_dict_expansion_works_when_nested_in_parent():
     """父模块递归时带着 `destination=`/`prefix=` 下来，展开仍必须生效。
 
-    只测 `MHSA(...).state_dict()` 会漏掉这个：独立调用时 prefix 为空，
-    而嵌在 `NbtTfNet` 里前缀是 `blocks.N.inner.M.attn.`。之前正是这里静默
-    失效（全网还残留 22 个 qkv 键）。
+    独立调用时 prefix 为空，嵌在父模块里前缀非空 —— 之前正是这里静默失效。
+    （官方结构重写后 trunk 不再含 MHSA，改用合成父模块覆盖嵌套路径。）
     """
-    net = build_katago_v7_net(board_size=19)
-    sd = net.state_dict()
+    parent = nn.Module()
+    parent.attn = MHSA(DIM, HEADS)
+    sd = parent.state_dict()
     assert not [k for k in sd if 'qkv' in k], '嵌套下 qkv 键没被展开'
-    q = [k for k in sd if k.endswith('.attn.q.weight')]
-    assert len(q) == N_BLOCKS * INNER, len(q)
-    # ⚠ 不能拿全网的 q 键拼 —— 12 通路的 stem 之类也有 `.q.weight` 同名键
-    # （`cat` 会得到 2816 行）。按 MHSA 的真实前缀精确定位一个 block。
-    # 用 MHSA 自己的 dim（不要写死 DIM：真实配置由 NBT_TF_CFG 决定）
-    dim = net.blocks[0].inner[0].attn.dim
-    fused = torch.cat([sd['blocks.0.inner.0.attn.%s.weight' % n] for n in ('q', 'k', 'v')],
+    for nm in ('q', 'k', 'v'):
+        assert 'attn.%s.weight' % nm in sd, (nm, sorted(sd))
+    fused = torch.cat([sd['attn.%s.weight' % n] for n in ('q', 'k', 'v')],
                       dim=0)
-    assert fused.shape == (3 * dim, dim), fused.shape
-    assert torch.equal(fused, net.blocks[0].inner[0].attn.qkv.weight.detach())
+    assert fused.shape == (3 * DIM, DIM), fused.shape
+    assert torch.equal(fused, parent.attn.qkv.weight.detach())
 
 
 # --------------------------------------------------------------------------- #
 # 4. 训练侧：梯度真的流到 qkv
 # --------------------------------------------------------------------------- #
 def test_gradients_reach_fused_qkv():
+    """梯度经 qkv 融合权重流动（模块级；全网已改用官方分离投影）。"""
     torch.manual_seed(0)
-    net = build_katago_v7_net()
-    net.train()
-    out = net(torch.randn(2, 22, 19, 19), torch.randn(2, 19))
-    out['policy_logits'].float().pow(2).mean().backward()
+    m = MHSA(DIM, HEADS)
+    m.train()
+    g = torch.Generator().manual_seed(1)
+    t = torch.randn(3, 11, DIM, generator=g)
+    pos = torch.stack([
+        torch.randint(0, 19, (3, 11), generator=g).float(),
+        torch.randint(0, 19, (3, 11), generator=g).float(),
+    ], -1)
+    m(t, pos).pow(2).mean().backward()
 
-    qkv = [(n, p) for n, p in net.named_parameters() if 'qkv' in n]
-    assert len(qkv) == N_BLOCKS * INNER
-    assert all(p.grad is not None for _, p in qkv), '有 qkv 没拿到梯度'
-    assert all(p.grad.abs().sum().item() > 0 for _, p in qkv), 'qkv 梯度全零'
+    assert m.qkv.weight.grad is not None, 'qkv 没拿到梯度'
+    assert m.qkv.weight.grad.abs().sum().item() > 0, 'qkv 梯度全零'
 
 
 def test_init_is_seed_stable_across_split_and_fused():

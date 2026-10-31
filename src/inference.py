@@ -35,6 +35,10 @@ from src.game.go_rules import GoBoard
 #       GoAI 会直接报错而不是放行一个随机 stem。
 # --------------------------------------------------------------------------- #
 _STEM_WEIGHT_KEYS = (
+    # 官方 KataGo V7 结构（katago_v7.NbtTfNet / katago_conv.KatagoConvNet）的 stem
+    # 键名是 conv_spatial.weight —— 必须排在候选里，否则 GoAI 的通道数校验
+    # 会把这两条官方结构路径整体拒掉。
+    "conv_spatial.weight",
     # resnet / convnext 现行架构的 stem；后面几项是给未来架构变体留的回退
     "backbone.conv1.weight",
     "backbone.stem.weight",

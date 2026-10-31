@@ -28,7 +28,6 @@ from src.networks.katago_v7 import (
     SCALE_INIT_CONV,
     NBT_TF_CFG,
     PolicyHead,
-    ScorebeliefHead,
     ValueHead,
     _ScaledConv2d,
     _ScaledLinear,
@@ -47,6 +46,9 @@ KATAGO_CONV_CFG.update({
     # 0-based；官方 1-based 的 7、12。
     'gpool_block_indices': (6, 11),
 })
+# params_* 锚点是 b10 NBT 的实测值，对 conv 网不成立，删掉防止误读
+for _k in [k for k in list(KATAGO_CONV_CFG) if k.startswith('params_')]:
+    del KATAGO_CONV_CFG[_k]
 
 
 class FixupNormAct(nn.Module):
@@ -91,7 +93,7 @@ class OrdinaryBlock(nn.Module):
         # 官方把残差分支最后一层零初始化，整网初始等于输入投影。
         nn.init.zeros_(self.conv2.weight)
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         y = self.conv1(self.normact1(x))
         y = self.conv2(self.normact2(y))
         return x + y
@@ -126,11 +128,11 @@ class GpoolBlock(nn.Module):
         self.normact2.initialize()
         nn.init.zeros_(self.conv2.weight)
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         a = self.normact1(x)
         r = self.conv1(a)
         g = self.normact_g(self.conv1g(a))
-        pooled = gpool_policy(g).flatten(1)             # (B, 3G)
+        pooled = gpool_policy(g, mask=mask).flatten(1)  # (B, 3G)
         r = r + self.linear_g(pooled).view(-1, self.mid_r, 1, 1)
         y = self.conv2(self.normact2(r))
         return x + y
@@ -162,17 +164,10 @@ class KatagoConvNet(nn.Module):
         ])
         self.norm_trunkfinal = FixupNormAct(C, use_gamma=False)
 
-        self.policy_head = PolicyHead(C, channels=c['policy_channels'],
-                                      gpool_channels=c['gpool_channels'],
-                                      num_outputs=c['policy_outputs'])
-        self.value_head = ValueHead(C, channels=c['value_channels'],
-                                    hidden=c['value_hidden'],
-                                    seki_classes=c['seki_classes'],
-                                    futurepos_channels=c['futurepos_channels'])
-        bins = 2 * (c['board_size'] ** 2 + c['extra_score_distr_radius'])
-        self.scorebelief_head = ScorebeliefHead(
-            3 * c['value_channels'], hidden=c['value_hidden'], num_bins=bins,
-            num_components=c['score_distr_components'])
+        # 官方 V7 头（positional 签名）；score-belief 已并入 ValueHead
+        self.policy_head = PolicyHead(C, c['policy_channels'],
+                                      c['gpool_channels'], c)
+        self.value_head = ValueHead(C, c['value_channels'], c['value_hidden'], c)
 
     def initialize(self):
         self.stem.initialize(scale=SCALE_INIT_CONV, gain=GAIN_SILU)
@@ -183,25 +178,26 @@ class KatagoConvNet(nn.Module):
         self.norm_trunkfinal.initialize()
         self.policy_head.initialize()
         self.value_head.initialize()
-        self.scorebelief_head.initialize()
         return self
 
-    def trunk(self, spatial, global_features):
+    def trunk(self, spatial, global_features, board_mask=None):
         x = self.stem(spatial)
         g = self.global_fc(global_features).reshape(
             -1, self.cfg['trunk_channels'], 1, 1)
         x = x + g
         for blk in self.blocks:
-            x = blk(x)
+            x = blk(x, mask=board_mask)
         return self.norm_trunkfinal(x)
 
     def forward(self, spatial, global_features, board_mask=None):
-        t = self.trunk(spatial, global_features)
+        # 官方约定（Model.forward）：mask = spatial 第 0 通道。未显式传入时
+        # 自行派生，与 NbtTfNet 行为一致。
+        if board_mask is None:
+            board_mask = spatial[:, 0:1]
+        t = self.trunk(spatial, global_features, board_mask)
         out = {'policy_logits': self.policy_head(t, board_mask)}
-        vout = self.value_head(t, t)
+        vout = self.value_head(t, board_mask, input_global=global_features)
         out.update({k: v for k, v in vout.items() if k != 'value_pooled'})
-        out['scorebelief_logits'] = self.scorebelief_head(
-            vout['value_pooled'], global_features)
         return out
 
     def ownership(self, out):

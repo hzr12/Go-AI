@@ -228,7 +228,7 @@ def _rope_freqs(freq: Any, num_heads: int, q_head_dim: int) -> np.ndarray:
     pairs = q_head_dim // 2
     if arr.shape != (num_heads, pairs, 2):
         raise ExportError(
-            f'rope.freq 形状应为 {(num_heads, pairs, 2)}，实得 {arr.shape}')
+            f'rope_freqs 形状应为 {(num_heads, pairs, 2)}，实得 {arr.shape}')
     return _f32(arr)
 
 
@@ -350,72 +350,86 @@ def _build_trunk(sd: Dict[str, Any], cfg: Dict[str, Any]) -> TrunkDesc:
         pb = f'blocks.{bi}'
         units = []
         for ui in range(INNER):
-            ub = f'{pb}.inner.{ui}'
+            # 官方 blockstack 布局：偶数下标 = attention，奇数 = ffn。
+            ab = f'{pb}.blockstack.{2 * ui}'
             # ---- attn 单元 → 官方 transformer_attention_block ----
             units.append(Block(
                 kind='transformer_attention_block',
                 desc=TransformerAttentionDesc(
-                    name=f'{ub}.attn',
+                    name=ab,
                     num_heads=H, num_kv_heads=H,
                     q_head_dim=QD, v_head_dim=QD,
                     use_rope=True, learnable_rope=True,
                     pre_ln=TransformerRMSNormDesc(
-                        name=f'{ub}.norm_attn',
+                        name=f'{ab}.norm1',
                         num_channels=M,
                         epsilon=TextFloat(1e-6),
-                        weight=_f32(_t(sd, f'{ub}.norm_attn.weight'))),
-                    q_proj=_mm(f'{ub}.attn.q', _t(sd, f'{ub}.attn.q.weight')),
-                    k_proj=_mm(f'{ub}.attn.k', _t(sd, f'{ub}.attn.k.weight')),
-                    v_proj=_mm(f'{ub}.attn.v', _t(sd, f'{ub}.attn.v.weight')),
-                    out_proj=_mm(f'{ub}.attn.out', _t(sd, f'{ub}.attn.out.weight')),
-                    rope_freqs_name=f'{ub}.attn.rope.freq',
+                        weight=_f32(_t(sd, f'{ab}.norm1.weight'))),
+                    q_proj=_mm(f'{ab}.q_proj', _t(sd, f'{ab}.q_proj.weight')),
+                    k_proj=_mm(f'{ab}.k_proj', _t(sd, f'{ab}.k_proj.weight')),
+                    v_proj=_mm(f'{ab}.v_proj', _t(sd, f'{ab}.v_proj.weight')),
+                    out_proj=_mm(f'{ab}.out_proj', _t(sd, f'{ab}.out_proj.weight')),
+                    rope_freqs_name=f'{ab}.rope_freqs',
                     rope_num_kv_heads=H, rope_num_pairs=QD // 2,
-                    rope_freqs=_rope_freqs(_t(sd, f'{ub}.attn.rope.freq'), H, QD)),
+                    rope_freqs=_rope_freqs(_t(sd, f'{ab}.rope_freqs'), H, QD)),
             ))
             # ---- ffn 单元 → 官方 transformer_ffn_block ----
-            # 我们的 SwiGLU = SiLU(x·up) ⊗ (x·gate) → ·down，
-            # 与官方 `use_swiglu=True` 的 linear1/linear_gate/linear2 一一对应。
+            # 官方 SwiGLU = SiLU(x·linear1) ⊗ (x·linear_gate) → ·linear2。
+            fb = f'{pb}.blockstack.{2 * ui + 1}'
             units.append(Block(
                 kind='transformer_ffn_block',
                 desc=TransformerFFNDesc(
-                    name=f'{ub}.ffn',
+                    name=fb,
                     num_channels=M,
                     ffn_channels=int(cfg['ffn_hidden']),
                     use_swiglu=True,
                     pre_ln=TransformerRMSNormDesc(
-                        name=f'{ub}.norm_ffn',
+                        name=f'{fb}.norm',
                         num_channels=M,
                         epsilon=TextFloat(1e-6),
-                        weight=_f32(_t(sd, f'{ub}.norm_ffn.weight'))),
-                    linear1=_mm(f'{ub}.ffn.up', _t(sd, f'{ub}.ffn.up.weight')),
-                    linear2=_mm(f'{ub}.ffn.down', _t(sd, f'{ub}.ffn.down.weight')),
-                    linear_gate=_mm(f'{ub}.ffn.gate', _t(sd, f'{ub}.ffn.gate.weight')),
+                        weight=_f32(_t(sd, f'{fb}.norm.weight'))),
+                    linear1=_mm(f'{fb}.ffn_linear1', _t(sd, f'{fb}.ffn_linear1.weight')),
+                    linear2=_mm(f'{fb}.ffn_linear2', _t(sd, f'{fb}.ffn_linear2.weight')),
+                    linear_gate=_mm(f'{fb}.ffn_linear_gate', _t(sd, f'{fb}.ffn_linear_gate.weight')),
                 ),
             ))
 
+        # normactconvp：fixup 无 gamma（forward = x + beta）⇒ identity BN。
+        # normactconvq：forward = x·(gamma+1) + beta ⇒ BN scale = gamma + 1
+        #（与 conv trunk 的 normact2 同一语义，gamma_weight_decay_center_1）。
         blocks.append(Block(
             kind='nested_bottleneck_block',
             desc=NestedBottleneckDesc(
                 name=pb,
                 num_blocks=len(units),
-                pre_bn=_bn(f'{pb}.normact', C,
-                           _t(sd, f'{pb}.normact.gamma'),
-                           _t(sd, f'{pb}.normact.beta')),
+                pre_bn=_bn(f'{pb}.normactconvp.norm', C,
+                           None,
+                           _t(sd, f'{pb}.normactconvp.norm.beta'),
+                           has_scale=False),
                 pre_activation=ActivationDesc(
-                    name=f'{pb}.normact.act',
+                    name=f'{pb}.normactconvp.act',
                     activation=ACTIVATION_SILU_OFFICIAL),
-                pre_conv=_conv(f'{pb}.conv_p', _t(sd, f'{pb}.conv_p.weight')),
+                pre_conv=_conv(f'{pb}.normactconvp.conv',
+                               _t(sd, f'{pb}.normactconvp.conv.weight')),
                 blocks=units,
-                post_bn=_bn(f'{pb}.normact_mid', M,
-                            _t(sd, f'{pb}.normact_mid.gamma'),
-                            _t(sd, f'{pb}.normact_mid.beta')),
+                post_bn=_bn(f'{pb}.normactconvq.norm', M,
+                            _f32(_t(sd, f'{pb}.normactconvq.norm.gamma')) + 1.0,
+                            _t(sd, f'{pb}.normactconvq.norm.beta')),
                 post_activation=ActivationDesc(
-                    name=f'{pb}.normact_mid.act',
+                    name=f'{pb}.normactconvq.act',
                     activation=ACTIVATION_SILU_OFFICIAL),
-                post_conv=_conv(f'{pb}.conv_q', _t(sd, f'{pb}.conv_q.weight')),
+                post_conv=_conv(f'{pb}.normactconvq.conv',
+                                _t(sd, f'{pb}.normactconvq.conv.weight')),
             ),
         ))
 
+    # trunk 末端：norm_trunkfinal 是 fixup NormMask（仅 beta，forward = x+beta）
+    # 后接 SiLU ⇒ 编码为 identity BN（mean=0/var=1/scale=1/has_scale=False）
+    # + SiLU。不能走 trunk_tip_rmsnorm：那是真归一化（除 RMS），语义不同。
+    unused_rmsnorm = RMSNormDesc(
+        name='unused_trunk_tip_rmsnorm', num_channels=0,
+        epsilon=TextFloat(1.0), spatial=False, cgroup_size=0,
+        gamma=np.zeros(0, np.float32), beta=np.zeros(0, np.float32))
     return TrunkDesc(
         name='model.trunk',
         num_blocks=NB,
@@ -427,27 +441,17 @@ def _build_trunk(sd: Dict[str, Any], cfg: Dict[str, Any]) -> TrunkDesc:
         regular_num_channels=int(cfg['trunk_channels']) * 9 // 16,
         dilated_num_channels=int(cfg['trunk_channels']) * 3 // 16,
         gpool_num_channels=int(cfg['policy_channels']),
-        trunk_norm_kind=TRUNK_NORM_KIND_RMSNORM,
+        trunk_norm_kind=TRUNK_NORM_KIND_STANDARD,
         trunk_options=(0, 0, 0, 0, 0),
-        initial_conv=_conv('model.stem', _t(sd, 'stem.weight')),
-        initial_matmul=_mm('model.linear_trunk', _t(sd, 'global_fc.weight')),
+        initial_conv=_conv('model.stem', _t(sd, 'conv_spatial.weight')),
+        initial_matmul=_mm('model.linear_trunk', _t(sd, 'linear_global.weight')),
         blocks=blocks,
         trunk_tip_activation=ActivationDesc(
             name='model.act_trunkfinal',
             activation=ACTIVATION_SILU_OFFICIAL),
-        trunk_tip_bn=BatchNormDesc(
-            name='unused_trunk_tip_bn', num_channels=0,
-            epsilon=TextFloat(1.0), has_scale=False, has_bias=False,
-            mean=np.zeros(0, np.float32), variance=np.zeros(0, np.float32),
-            scale=np.zeros(0, np.float32), bias=np.zeros(0, np.float32)),
-        trunk_tip_rmsnorm=RMSNormDesc(
-            name='model.norm_trunkfinal',
-            num_channels=C,
-            epsilon=TextFloat(TRUNK_TIP_RMSNORM_EPS),
-            spatial=TRUNK_TIP_RMSNORM_SPATIAL,
-            cgroup_size=0,
-            gamma=_f32(_t(sd, 'norm_trunkfinal.gamma')),
-            beta=_f32(_t(sd, 'norm_trunkfinal.beta'))),
+        trunk_tip_bn=_bn('model.norm_trunkfinal', C, None,
+                         _t(sd, 'norm_trunkfinal.beta'), has_scale=False),
+        trunk_tip_rmsnorm=unused_rmsnorm,
         sgf_metadata_encoder=None,
     )
 
@@ -472,36 +476,35 @@ def _build_policy_head(sd: Dict[str, Any], cfg: Dict[str, Any]) -> PolicyHeadDes
         name='model.policy_head',
         policy_out_channels=bin_policy_out,
         policy_options=(0, 0, 0),
-        p1_conv=_conv('model.policy_head.conv1p', _t(sd, 'policy_head.conv.weight')),
-        g1_conv=_conv('model.policy_head.conv1g', _t(sd, 'policy_head.conv_g.weight')),
+        p1_conv=_conv('model.policy_head.conv1p', _t(sd, 'policy_head.conv1p.weight')),
+        g1_conv=_conv('model.policy_head.conv1g', _t(sd, 'policy_head.conv1g.weight')),
         g1_bn=_bn('model.policy_head.biasg', G, None,
-                  _t(sd, 'policy_head.normact_g.beta'), has_scale=False),
+                  _t(sd, 'policy_head.biasg.beta'), has_scale=False),
         g1_activation=ActivationDesc(
             name='model.policy_head.actg',
             activation=ACTIVATION_SILU_OFFICIAL),
         gpool_to_bias_mul=_mm('model.policy_head.linear_g',
-                              _t(sd, 'policy_head.fuse.weight')),
-        p1_bn=_bn('model.policy_head.bias1p', P, None,
-                  _t(sd, 'policy_head.normact.beta'), has_scale=False),
+                              _t(sd, 'policy_head.linear_g.weight')),
+        p1_bn=_bn('model.policy_head.bias2', P, None,
+                  _t(sd, 'policy_head.bias2.beta'), has_scale=False),
         p1_activation=ActivationDesc(
             name='model.policy_head.actp',
             activation=ACTIVATION_SILU_OFFICIAL),
         p2_conv=_conv('model.policy_head.conv2p',
-                      _t(sd, 'policy_head.out.weight')[:bin_policy_out]),
-        # pass 支路：gpoolToPassMul(3G→P) 与 gpoolToPassBias(P) 被我们的
-        # `pass_fc1`（Linear(3G→P, bias=True)）**合并**成一步 ——
-        # `Linear(xW + b)` 与 `MatMul` 后 `MatBias` 在数值上完全等价。
+                      _t(sd, 'policy_head.conv2p.weight')[:bin_policy_out]),
+        # pass 支路：官方 linear_pass 本来就是 Linear(3G→P, bias=True)，
+        # 与 gpoolToPassMul + gpoolToPassBias 的合并表示数值等价。
         gpool_to_pass_mul=_mm('model.policy_head.linear_pass',
-                              _t(sd, 'policy_head.pass_fc1.weight')),
+                              _t(sd, 'policy_head.linear_pass.weight')),
         gpool_to_pass_bias=MatBiasDesc(
             name='model.policy_head.linear_pass_bias',
             num_channels=P,
-            weights=_f32(_t(sd, 'policy_head.pass_fc1.bias'))),
+            weights=_f32(_t(sd, 'policy_head.linear_pass.bias'))),
         pass_activation=ActivationDesc(
             name='model.policy_head.actpass',
             activation=ACTIVATION_SILU_OFFICIAL),
         gpool_to_pass_mul2=_mm('model.policy_head.linear_pass2',
-                               _t(sd, 'policy_head.pass_fc2.weight')[:bin_policy_out]),
+                               _t(sd, 'policy_head.linear_pass2.weight')[:bin_policy_out]),
     )
 
 
@@ -519,44 +522,49 @@ def _build_value_head(sd: Dict[str, Any], cfg: Dict[str, Any]) -> ValueHeadDesc:
     V = int(cfg['value_channels'])
     W = int(cfg['value_hidden'])
 
-    # sv3 六通道。**写 raw**（官方引擎会自己做
-    # softplus / ×multiplier 后处理），我们 forward 侧乘过的倍率在这里
-    # 必须**不能再乘**，否则会被乘两次。
-    sv3_w = np.asarray(_t(sd, 'value_head.scores.weight'))
-    sv3_b = np.asarray(_t(sd, 'value_head.scores.bias'))
-    if sv3_w.shape[0] != 6 or sv3_b.shape[0] != 6:
+    # sv3 六通道 ← linear_miscvaluehead 的前 6 个通道（官方通道序
+    # scoreMean/scoreStdev/lead/varTimeLeft/shorttermWinloss/shorttermScore，
+    # 后 4 通道与 moremiscvalue、score-belief 系全是训练辅助，.bin 不含）。
+    # **写 raw**（官方引擎会自己做 softplus / ×multiplier 后处理），我们
+    # forward 侧乘过的倍率在这里必须**不能再乘**，否则会被乘两次。
+    sv3_w = np.asarray(_t(sd, 'value_head.linear_miscvaluehead.weight'))
+    sv3_b = np.asarray(_t(sd, 'value_head.linear_miscvaluehead.bias'))
+    if sv3_w.shape[0] < 6 or sv3_b.shape[0] < 6:
         raise ExportError(
-            f'value_head.scores 应为 6 通道（官方 sv3Mul.out_channels=6），'
+            f'value_head.linear_miscvaluehead 至少要 6 通道'
+            f'（官方 sv3Mul.out_channels=6），'
             f'实得 weight{tuple(sv3_w.shape)} bias{tuple(sv3_b.shape)}。'
-            f'请先确认 ValueHead 已扩到 6 通道。')
+            f'请确认 ValueHead 用的是官方 10 通道 miscvaluehead。')
+    sv3_w = sv3_w[:6]
+    sv3_b = sv3_b[:6]
 
     return ValueHeadDesc(
         name='model.value_head',
         value_options=(0, 0, 0),
-        v1_conv=_conv('model.value_head.conv1', _t(sd, 'value_head.conv.weight')),
+        v1_conv=_conv('model.value_head.conv1', _t(sd, 'value_head.conv1.weight')),
         v1_bn=_bn('model.value_head.bias1', V, None,
-                  _t(sd, 'value_head.normact.beta'), has_scale=False),
+                  _t(sd, 'value_head.bias1.beta'), has_scale=False),
         v1_activation=ActivationDesc(
             name='model.value_head.act1',
             activation=ACTIVATION_SILU_OFFICIAL),
-        v2_mul=_mm('model.value_head.linear2', _t(sd, 'value_head.fc.weight')),
+        v2_mul=_mm('model.value_head.linear2', _t(sd, 'value_head.linear2.weight')),
         v2_bias=MatBiasDesc(
             name='model.value_head.bias2',
-            num_channels=W, weights=_f32(_t(sd, 'value_head.fc.bias'))),
+            num_channels=W, weights=_f32(_t(sd, 'value_head.linear2.bias'))),
         v2_activation=ActivationDesc(
             name='model.value_head.act2',
             activation=ACTIVATION_SILU_OFFICIAL),
         v3_mul=_mm('model.value_head.linear_valuehead',
-                   _t(sd, 'value_head.outcome.weight')),
+                   _t(sd, 'value_head.linear_valuehead.weight')),
         v3_bias=MatBiasDesc(
             name='model.value_head.bias_valuehead',
-            num_channels=3, weights=_f32(_t(sd, 'value_head.outcome.bias'))),
+            num_channels=3, weights=_f32(_t(sd, 'value_head.linear_valuehead.bias'))),
         sv3_mul=_mm('model.value_head.linear_miscvaluehead', sv3_w),
         sv3_bias=MatBiasDesc(
             name='model.value_head.bias_miscvaluehead',
             num_channels=6, weights=_f32(sv3_b)),
-        v_ownership_conv=_conv('model.value_head.conv1o',
-                               _t(sd, 'value_head.ownership.weight')),
+        v_ownership_conv=_conv('model.value_head.conv_ownership',
+                               _t(sd, 'value_head.conv_ownership.weight')),
     )
 
 
@@ -643,14 +651,30 @@ def export_checkpoint(checkpoint: str, out_path: str, name: str = 'goai_v7',
     else:
         raise ExportError(f'未知 arch={arch!r}，只支持 nbt / conv')
 
-    # 用真实模型实例校验结构一致（顺带暴露多余的键）
-    want = set(net.state_dict())
-    have = set(sd)
-    missing = sorted(want - have)
+    # 过一遍真实模型实例：NbtTfNet._load_from_state_dict 会在 prefix='' 时
+    # 就地把旧布局键（inner.*/stem.*/policy_head.conv* …）迁移成官方键并
+    # 打印 DROP 报告；新布局 checkpoint 则原样 1:1 加载。
+    # strict=False：旧 ckpt 允许缺 4 个新初始化键（misc/moremisc valuehead）。
+    incompatible = net.load_state_dict(sd, strict=False)
+    unexpected = sorted(incompatible.unexpected_keys)
+    if unexpected:
+        raise ExportError(
+            f'checkpoint 有 {len(unexpected)} 个网络不认识的键，例如 '
+            f'{unexpected[:4]}。导出前请确认 checkpoint 与当前网络结构一致。')
+    known_new_init = {
+        'value_head.linear_miscvaluehead.weight',
+        'value_head.linear_miscvaluehead.bias',
+        'value_head.linear_moremiscvaluehead.weight',
+        'value_head.linear_moremiscvaluehead.bias',
+    }
+    missing = sorted(set(incompatible.missing_keys) - known_new_init)
     if missing:
         raise ExportError(
             f'checkpoint 缺 {len(missing)} 个张量，例如 {missing[:4]}。'
             f'导出前请确认 checkpoint 与当前网络结构一致。')
+    # 从 net 取全量官方键 state_dict（含被迁移的值与 4 个新初始化键），
+    # 后续 builder 只认官方键名。
+    sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     model = build_model_desc(sd, cfg, name=name)
     save_model_file(model, out_path)
     return out_path
