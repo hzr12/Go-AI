@@ -32,7 +32,7 @@ import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 # 位置散列的**唯一事实来源**是 `src/data/pos_hash.py`。这里只做 re-export，
 # 好让 `label_sgf.py` 现有的 `_p0.pos_hash_block` 调用**逐位不变** ——

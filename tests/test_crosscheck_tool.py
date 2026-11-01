@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B7 · `scripts/crosscheck_stdata.py` 这个**工具**本身的测试。
+"""B7 · `src/data_pipeline/crosscheck.py` 这个**工具**本身的测试。
 
 被测对象是工具，不是 ``src/data`` 的实现（实现的正确性由
 ``tests/test_v7_assemble.py`` / ``test_v7_ladders.py`` / ``test_v7_planes.py``
@@ -31,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from scripts import crosscheck_stdata as cc  # noqa: E402
+from src.data_pipeline import crosscheck as cc  # noqa: E402
 
 N = 19
 SPATIAL_C = 22

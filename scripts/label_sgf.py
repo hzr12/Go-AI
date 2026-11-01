@@ -9,7 +9,7 @@
 输出
 ----
 一个 npz，每行一个被搜索的局面：
-    pos_hash  uint64  (N,)      位置 hash（与 probe0_join.py 同口径）
+    pos_hash  uint64  (N,)      位置 hash（与 src/data_pipeline/join.py 同口径）
     policy    float16 (N,362)  软标签：visits 归一化，362 = 361 点 + pass
     root_win  float32 (N,)      根胜率（0..1，黑方视角）
     score_mean/score_stdev     根目数期望/标准差
@@ -19,7 +19,7 @@
 
 join 契约
 ---------
-`pos_hash` 与 `scripts/probe0_join.py` 的 `pos_hash_block` **完全同口径**
+`pos_hash` 与 `src/data_pipeline/join.py` 的 `pos_hash_block` **完全同口径**
 (board+to_play+ko)，因此可与 `full.npz` 直接 join；不可靠的 `game_id` 一律不用。
 
 坐��口径
@@ -48,15 +48,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.data.sgf_parser import SGFParser  # noqa: E402
 from src.game.go_rules import GoBoard  # noqa: E402
 
-# 位置散列**复用** probe0_join 的实现，而不是在这里重写一遍：两处口径一旦
-# 分叉，标签就 join 不上，而这种错不会报错、只会在训练时表现为「标签没生效」。
-import importlib.util as _ilu  # noqa: E402
-
-_spec = _ilu.spec_from_file_location(
-    "probe0_join", os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "probe0_join.py"))
-_p0 = _ilu.module_from_spec(_spec)
-_spec.loader.exec_module(_p0)
+# 位置散列**复用** src.data_pipeline.join 的实现，而不是在这里重写一遍：
+# 两处口径一旦分叉，标签就 join 不上，而这种错不会报错、只会在训练时
+# 表现为「标签没生效」。
+import src.data_pipeline.join as _p0  # noqa: E402
 
 BOARD = 19
 N_ACTIONS = BOARD * BOARD + 1          # 362，末位 pass
@@ -418,7 +413,7 @@ def save_resume_fingerprint(out_path, fp):
 
 # --------------------------------------------------------------------------- #
 def pos_hash_one(board, to_play, ko):
-    """单个局面的位置 hash（与 probe0_join.pos_hash_block 同口径）。"""
+    """单个局面的位置 hash（与 src.data_pipeline.join.pos_hash_block 同口径）。"""
     b = np.asarray(board, dtype=np.int8).reshape(1, BOARD, BOARD)
     return _p0.pos_hash_block(b, np.array([to_play], np.int8),
                               np.array([ko], np.int16))[0]
@@ -659,7 +654,7 @@ def main():
     ap.add_argument("--max-games", type=int, default=0, help="0=全部")
     ap.add_argument("--game-frac", type=float, default=0.0,
                     help="按比例随机抽局（0=不抽）。与 --max-games 互斥，"
-                         "1.5% ≈ 0.015。抽的是**局**，再在局内取 "
+                         "1.5%% ≈ 0.015。抽的是**局**，再在局内取 "
                          "--move-lo~--move-hi 区间")
     ap.add_argument("--max-visits", type=int, default=36,
                     help="每局面的 search 预算。 KataGo 实际达成 = 此值 + 1"

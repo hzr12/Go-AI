@@ -58,13 +58,13 @@ worker**」。所以：
 ch18/ch19：官方算 area 前先提死子，本仓 `GoBoard.score()` 不做（spec §5.1 刻意
 保留）⇒ 与本仓口径**已知不一致**，且**绝对量是批次特定的**（换归档不复现）。
 转换器若在这里"修正"，等于凭空发明第三种偏差。本脚本按原样写入，并把该批次
-标进 `meta_json`（逐通道资格表直接从 `scripts/crosscheck_stdata.py` 的
+标进 `meta_json`（逐通道资格表直接从 `src/data_pipeline/crosscheck.py` 的
 `SPATIAL_SPEC` / `GLOBAL_SPEC` 引用，**不重抄一份** —— 两份资格表迟早分叉）。
 
 `komi`：`katago_npz.COL_KOMI = 47` 读到的其实是 **selfKomi**（相对当前行棋方、
 带官方 draw-jitter）—— 实测三个归档上 `globalTargetsNC[:,47]` 与
 `globalInputNC[:,5] × 20` **逐行完全相等**（匹配率 1.0000），而后者正是
-`crosscheck_stdata._global_ch18` 认定的 selfKomi。`katago_npz` 的 docstring 写
+`src.data_pipeline.crosscheck._global_ch18` 认定的 selfKomi。`katago_npz` 的 docstring 写
 「47 komi（±7.5）」—— 在「全是 komi 7.5」的批次上碰巧成立。
 本脚本**不修**（不猜贴目在哪一列），只把它圈进 :func:`check_plausibility`
 的物理可能域并**逐批打标记**。
@@ -119,7 +119,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from scripts.crosscheck_stdata import (  # noqa: E402
+from src.data_pipeline.crosscheck import (  # noqa: E402
     ALIGNED,
     GLOBAL_SPEC,
     KNOWN_DIVERGENT,
@@ -926,7 +926,7 @@ def iter_npz_members(archive):
     """流式产出 ``(成员名, NpzFile)``。
 
      **流式读，禁止 ``getmembers()``**：那要把整个 1.5 GB 归档走一遍才能开始
-      干活（同一纪律见 `crosscheck_stdata.load_sample` 与
+      干活（同一纪律见 `src.data_pipeline.crosscheck.load_sample` 与
       `scripts/build_dataset.py`）。
      模式用 ``r|*`` 而不是 ``r|gz`` —— 三个归档里有一个是**不压缩**的
       ``.tar``，``r|gz`` 会在它上面直接抛异常。
@@ -1278,7 +1278,7 @@ def convert(archives, out_path, *, policy_topk=POLICY_TOPK, limit=None,
 def build_meta(*, out_path, per_archive, counts, n_rows, members,
                policy_topk, keep_qvalue, compress, level, spec, elapsed,
                num_shards=1, shard_id=0, total_rows_all_shards=None):
-    """`meta_json` 的内容。**通道资格表直接引用 `crosscheck_stdata`。**"""
+    """`meta_json` 的内容。**通道资格表直接引用 `src.data_pipeline.crosscheck`。**"""
     return {
         'tool': 'scripts/stdata_to_npz.py',
         'schema_version': SCHEMA_VERSION,

@@ -1,7 +1,7 @@
 """`pos_hash` 与 `kata_labels.npz` join 的测试。
 
 两条要害：
-1. **散列必须与 `probe0_join.py` / `label_sgf.py` 逐位一致** —— 已经落盘的
+1. **散列必须与 `src/data_pipeline/join.py` / `label_sgf.py` 逐位一致** —— 已经落盘的
    `kata_labels.npz` 里的 `pos_hash` 列是用旧实现算的。改种子 / 改公式都会
    让 join 静默变空，而症状看不出原因。
 2. **join 必须是多对多里可控的那种** —— 同一局面在多局里出现
@@ -79,12 +79,12 @@ def test_pos_hash_one_matches_block():
     assert np.array_equal(one, blk), '单点版与批量版不一致'
 
 
-def test_probe0_join_reexport_is_bit_identical():
-    """`probe0_join` 改成 re-export 后，散列必须**逐位不变** ——
+def test_join_module_reexport_is_bit_identical():
+    """散列模块库化后（src.data_pipeline.join），散列必须**逐位不变** ——
     `label_sgf.py` 现有的 `_p0.pos_hash_block` 调用与已落盘的 `pos_hash` 列
     都依赖这一点。"""
     import importlib
-    m = importlib.import_module('scripts.probe0_join')
+    m = importlib.import_module('src.data_pipeline.join')
     b, tp, ko = _rand_positions(6, seed=3)
     assert np.array_equal(m.pos_hash_block(b, tp, ko), pos_hash_block(b, tp, ko))
 

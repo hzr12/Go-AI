@@ -435,8 +435,8 @@ def test_train_epochs_source_wires_ppo_only():
     assert 's.probs[action]' in ssrc, '回退后 logq 必须取 q（s.probs）'
     # append 进 data 的必须是 8 元组，末位是 logq
     assert 's.mask, logq))' in ssrc, '采集行末位必须是 logq（8 元组契约）'
-    # async 端同一契约（路线图要求同步 async_pipeline.py 调用点）
-    import scripts.async_pipeline as ap
+    # async 端同一契约（路线图要求同步 src/selfplay/async_pipeline.py 调用点）
+    import src.selfplay.async_pipeline as ap
     asrc = inspect.getsource(ap.SelfPlayWorker._play_one_game)
     assert 'sample_move(' in asrc, 'async 采集未走走子器（应与串行同一实现）'
     assert 'MCTS(' not in asrc, 'async 采集仍在构造 MCTS'

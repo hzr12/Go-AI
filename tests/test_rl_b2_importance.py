@@ -215,10 +215,10 @@ def test_importance_weight_max_argument_exists_and_validated():
     assert 'w_max < 1.0' in src, 'W < 1 未被拒（W<1 会让截断区间为空）'
 
 
-def test_async_pipeline_uses_sampler_not_mcts():
+def test_selfplay_worker_uses_sampler_not_mcts():
     """异步采集必须与串行同一契约：无 MCTS、8 元组、logq 回退按 π 重算。"""
     import inspect
-    from scripts.async_pipeline import SelfPlayWorker
+    from src.selfplay.async_pipeline import SelfPlayWorker
     src = inspect.getsource(SelfPlayWorker._play_one_game)
     assert 'sample_move(' in src, '异步采集未走子器'
     assert 'MCTS(' not in src, '异步采集仍在构造 MCTS'

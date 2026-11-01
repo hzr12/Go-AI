@@ -35,7 +35,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import scripts.async_pipeline as ap
+import src.selfplay.async_pipeline as ap
 from scripts.selfplay_train import (
     _drain_queue_into_buffer, _ensure_async_pipeline, _shutdown_async_pipeline)
 
@@ -175,9 +175,9 @@ def _pipeline_with(workers, data_queue=None, event=None):
 
 
 def _patch_pipeline_cls(monkeypatch):
-    """把 `scripts.async_pipeline.AsyncSelfPlayPipeline` 换成记录型替身。
+    """把 `src.selfplay.async_pipeline.AsyncSelfPlayPipeline` 换成记录型替身。
 
-    `_ensure_async_pipeline` 在函数体内 `from scripts.async_pipeline import
+    `_ensure_async_pipeline` 在函数体内 `from src.selfplay.async_pipeline import
     AsyncSelfPlayPipeline`，调用时才查模块属性 → 打补丁有效，且不需要真起进程。
     """
     built = []

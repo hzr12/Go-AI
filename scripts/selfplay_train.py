@@ -532,7 +532,7 @@ def _ensure_async_pipeline(holder, args, model_path=None, onnx_model=None):
     一进 run() 的 while 就看到 stop_event 已置位而秒退。因此每轮迭代 stop 之后
     必须由 `_shutdown_async_pipeline` 把引用置 None，这里在下一轮重新构造。
     """
-    from scripts.async_pipeline import AsyncSelfPlayPipeline
+    from src.selfplay.async_pipeline import AsyncSelfPlayPipeline
 
     pipeline = getattr(holder, '_pipeline', None)
     if pipeline is None:
@@ -613,7 +613,7 @@ def _drain_queue_into_buffer(data_queue, buffer, args, bs, n_actions, max_stall=
                 f"（max_wait={max_wait}s）：worker 存活但无产出，判定已卡死 —— "
                 f"collected={collected} len(buffer)={len(buffer)} / 目标 {target}。"
                 f"存活信号可信不代表会出数据：SelfPlayWorker.run() 的 except "
-                f"Exception 会吞掉每局必失败的异常并无限重试（async_pipeline.py），"
+                f"Exception 会吞掉每局必失败的异常并无限重试（src/selfplay/async_pipeline.py），"
                 f"典型成因是 MCTS 配置错误（--sims/--dir-alpha 等）、规则层断言或 "
                 f"MCTS 内 MemoryError。请核对这些参数与 worker 的 stderr。")
     return collected

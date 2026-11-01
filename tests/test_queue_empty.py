@@ -242,14 +242,14 @@ def test_pipeline_has_live_worker_uses_stop_event_and_worker_alive():
 
 
 def test_real_pipeline_exposes_liveness_signal():
-    """锁住真实调用点依赖的上游契约（async_pipeline.py:260 的 self.workers、:259 的 stop_event）。
+    """锁住真实调用点依赖的上游契约（src/selfplay/async_pipeline.py:260 的 self.workers、:259 的 stop_event）。
 
     若上游把 workers/stop_event 改名或删掉，存活判定会静默退化成 False，误杀慢启动的训练。
     构造真实流水线（不 start，不起进程）断言容器形状；元素类型由 SelfPlayWorker
     的 Process 继承关系保证。finally 关闭底层 mp.Queue，不在测试进程留句柄。
     """
     from multiprocessing import Process
-    from scripts.async_pipeline import AsyncSelfPlayPipeline, SelfPlayWorker
+    from src.selfplay.async_pipeline import AsyncSelfPlayPipeline, SelfPlayWorker
 
     assert issubclass(SelfPlayWorker, Process), \
         'worker 必须是 Process 子类才能提供 is_alive() 存活信号'

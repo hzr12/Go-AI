@@ -33,7 +33,7 @@ import multiprocessing as mp
 from multiprocessing import Process, Queue, Value
 from typing import Dict, Any, Optional
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import numpy as np
 

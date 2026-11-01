@@ -19,10 +19,10 @@
 
 用法::
 
-    python scripts/crosscheck_stdata.py --npz-count 200 --rows-per-npz 40
-    python scripts/crosscheck_stdata.py --only ch14,ch17 --verbose
-    python scripts/crosscheck_stdata.py --json out.json
-    python scripts/crosscheck_stdata.py --min-rate 1.0        # 门禁（只查 ALIGNED）
+    python -m src.data_pipeline.crosscheck --npz-count 200 --rows-per-npz 40
+    python -m src.data_pipeline.crosscheck --only ch14,ch17 --verbose
+    python -m src.data_pipeline.crosscheck --json out.json
+    python -m src.data_pipeline.crosscheck --min-rate 1.0        # 门禁（只查 ALIGNED）
 
  **两个口径必须一起看，缺一不可**
 --------------------------------
@@ -82,7 +82,7 @@ import tarfile
 
 import numpy as np
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
@@ -647,7 +647,7 @@ def build_report(spatial, glob, ko, sample_info):
     for r in rows.values():
         tally[r['eligibility']] += 1
     return {
-        'tool': 'scripts/crosscheck_stdata.py',
+        'tool': 'src/data_pipeline/crosscheck.py',
         'sample': sample_info,
         'spatial': [rows[('spatial', c)] for c in range(SPATIAL_CHANNELS)],
         'global': ([rows[('global', c)] for c in range(GLOBAL_CHANNELS)]
