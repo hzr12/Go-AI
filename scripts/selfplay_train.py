@@ -64,21 +64,46 @@ from src.search.light_rollout import FastPolicy, DiverseRolloutPolicy
 from src.search.v7_features import is_v7_spatial
 
 
-# --------------------------------------------------------------------------- #
-# Playout 随机化增强：根据步数轮换策略
-# --------------------------------------------------------------------------- #
-def _get_rollout_policy(use_diverse=False, board_size=19):
-    """创建 rollout 策略（基础或多样化）。"""
-    if use_diverse:
-        return DiverseRolloutPolicy(board_size, num_strategies=4)
-    return FastPolicy(board_size)
 
+# --------------------------------------------------------------------------- #
+# P4-1 拆分（task-15）：下列符号 verbatim 迁入 src/selfplay/ 包，此处回绑，
+# 保持 `scripts.selfplay_train.X` 与测试 named import 的既有契约。
+# 被 monkeypatch 的符号（GoAI / self_play_game / sample_move /
+# _auto_select_device / _adapt_kl_coef / _ppo_value_loss / _compute_advantage）
+# 仍定义在本文件内 —— 调用方（main / self_play_game / train_epochs /
+# _selfplay_worker）未搬家，patch 落点 == 读点，故无需 sys.modules 重定向。
+# --------------------------------------------------------------------------- #
+from src.selfplay.config import (  # noqa: E402
+    ARCHIVED_SEARCH_ARGS,
+    _log_archived_search_args,
+    _selfplay_kwargs,
+)
+from src.selfplay.losses import (  # noqa: E402
+    _KL_BETA_MAX,
+    _KL_BETA_MIN,
+    _importance_weight,
+    _ppo_policy_loss,
+    _standardize_advantage,
+)
+from src.selfplay.rollout import (  # noqa: E402
+    _get_rollout_policy,
+    _poll_worker_results,
+    _reap_processes,
+    _run_parallel_workers,
+    _sample_rollout_move,
+    augment8,
+)
+from src.selfplay.trainer import (  # noqa: E402
+    _drain_queue_into_buffer,
+    _ensure_async_pipeline,
+    _finalize_checkpoint,
+    _pipeline_has_live_worker,
+    _process_game_data,
+    _save_checkpoint,
+    _shutdown_async_pipeline,
+    compute_td_target,
+)
 
-def _sample_rollout_move(policy, board, step, rng):
-    """根据策略类型采样 move。"""
-    if isinstance(policy, DiverseRolloutPolicy):
-        return policy.sample_move(board, step, rng)
-    return policy.sample_move(board, rng)
 
 
 # --------------------------------------------------------------------------- #
@@ -198,194 +223,6 @@ def self_play_game(ai, board_size, max_moves, temperature,
     return data, board.score()
 
 
-def _selfplay_kwargs(args, bs):
-    """把 argparse Namespace 映射成自对弈一局所需的**全部**关键字参数。
-
-    并行 worker（_selfplay_worker）与 main() 串行分支曾各手写一份参数映射，
-    两者不一致且是**静默**分叉：worker 漏传 rollout_steps，落回本模块的函数签名
-    默认 None（MCTS 语义 = 2*N*N 步），而 --rollout-steps 的 argparse 默认是 60
-    —— 同一份 args，并行与串行跑出不同的对局（9 盘 162 步 vs 60 步，19 盘 722 步
-    vs 60 步）。集中到本函数后，增删改参数只改一处。
-
-    取值规则：全部经 getattr + **argparse 真实默认值**兜底（逐项对齐 main() 的
-    argparse 默认）。两层理由：
-      - getattr 兜底保留 worker 侧对残缺 Namespace 的容错（旧代码就有这层防御，
-        子进程拿到的 args 若被上游裁剪过，不该直接 AttributeError）；
-      - 兜底值与 argparse 默认保持一致，避免「残缺 Namespace 跑出的对局又与
-        命令行不同」——那等于把刚合并的分叉换个地方复活。
-    四个 0/1 标志统一 bool 归一化，两条路径类型一致。
-
-    2026-09-30（去 MCTS）：原来这里的 17 个搜索参数（sims / expand_topk /
-    expand_chunk / c_puct / virtual_loss / num_threads(=mcts_threads) /
-    spec_prefetch / use_rollout / rollout_lambda / rollout_steps /
-    leaf_ab_depth / use_diverse_rollout / vector_backup …）**全部移出**：RL
-    不再构造 MCTS，传了也没有接收方。它们在 argparse 里**保留定义**（旧脚本/
-    旧文档的命令行一个字都不用改），启动时由 `_log_archived_search_args` 打一行
-    汇总说明「已归档、不生效」——忽略但留痕，不静默。
-    """
-    return {
-        'board_size': bs,
-        # --max-moves 默认 None → 3×点数（与旧两处写法逐字一致）
-        'max_moves': getattr(args, 'max_moves', None) or 3 * bs * bs,
-        # 采样温度（作用于 q；原来的 MCTS 构造温度语义已随 MCTS 一起归档）
-        'temperature': getattr(args, 'temperature', 1.0),
-        # N 步 minimax 推演：与 webui 的 --policy-depth/width/topk 同一套语义
-        'lookahead_depth': getattr(args, 'lookahead_depth', 2),
-        'lookahead_topk': getattr(args, 'lookahead_topk', 12),
-        'lookahead_width': getattr(args, 'lookahead_width', 4),
-        # 价值 → 概率的 τ_v（webui hybrid 沿用 0.2）
-        'lookahead_temp': getattr(args, 'lookahead_temp', 0.2),
-        # q 里分给根策略的质量（保证满支撑，见 policy_sampler 模块 docstring）
-        'mix': getattr(args, 'lookahead_mix', DEFAULT_MIX),
-    }
-
-
-#: 去 MCTS 后**归档**（保留定义、不生效）的参数 → 各自原本管什么。
-#: 启动时打一行汇总（`_log_archived_search_args`），让「传了却没生效」可见。
-ARCHIVED_SEARCH_ARGS = {
-    'sims': '每手 MCTS 模拟数（RL 已无搜索）',
-    'expand_topk': 'MCTS 展开候选数',
-    'expand_chunk': 'MCTS 展开期 α-β 界截断块',
-    'expand_chunk_alpha': '展开期界参数',
-    'expand_chunk_beta': '展开期界参数',
-    'c_puct': 'PUCT 探索系数',
-    'virtual_loss': 'MCTS 虚拟损失',
-    'mcts_threads': 'MCTS 搜索线程数',
-    'num_threads': 'MCTS 搜索线程数（本来就是死参数）',
-    'spec_prefetch': 'MCTS 叶子推测预评估',
-    'use_rollout': 'LightPLS 叶子价值融合（只在 MCTS 叶子内）',
-    'rollout_lambda': 'rollout 在叶子价值中的权重',
-    'rollout_steps': '单次 rollout 最大步数',
-    'rollout_threads': 'rollout 线程数',
-    'use_diverse_rollout': '多样化 rollout 策略',
-    'mcts_vector_backup': 'MCTS 向量化回传',
-    'leaf_ab_depth': '叶内浅层 α-β 深度',
-    'leaf_ab_width': '叶内每节点 top-W 宽度',
-    'priors_leaf': '叶子直接用先验（已钉死为签名默认）',
-    'dir_alpha': '根 Dirichlet 噪声 α',
-    'dir_eps': '根 Dirichlet 噪声权重',
-}
-
-
-def _log_archived_search_args(args, logger=None):
-    """打印「已归档」的搜索参数：全部列出，并标出哪些被显式传了非默认值。
-
-    为什么要有这一行（D1 口径：忽略但留痕）：用户照着旧 run.txt 抄命令行时，
-    这些参数**照旧能被解析**（不报错），但对 RL 已完全不生效。静默忽略会让人
-    以为「我 --sims 48 起得很快」——那现在是每手 2 次批量前向，与 sims 无关。
-    """
-    import argparse as _ap
-    touched = []
-    for name in ARCHIVED_SEARCH_ARGS:
-        if not hasattr(args, name):
-            continue
-        val = getattr(args, name)
-        # 与 argparse 默认比较：只有「非默认」才是用户真的想调它
-        for a in (_ap.ArgumentParser(),):
-            pass
-        touched.append((name, val))
-    msg = ('[rl] 搜索参数已随 MCTS 归档（共 %d 个，传了也不生效）：%s'
-           % (len(ARCHIVED_SEARCH_ARGS),
-              ', '.join('--%s' % k for k in sorted(ARCHIVED_SEARCH_ARGS))))
-    line2 = '[rl] 当前生效的落子参数：--lookahead-depth/-topk/-width/-temp、' \
-            '--lookahead-mix、--temperature'
-    if logger is not None:
-        logger.warning(msg)
-        logger.info(line2)
-    else:
-        print(msg, flush=True)
-        print(line2, flush=True)
-    return touched
-
-
-def augment8(plane, target, n, action=None):
-    """8 对称增强：4 旋转 × 2 镜像（全向量化，复用 GoBoard.apply_symmetry_batch）。
-
-    旧版逐 t 8 次 np.rot90 + 8 次 Python 循环；新版把平面与目标棋盘各走一次
-    分组向量化变换，尾部一次批量构造 target，消除全部逐样本循环。
-    返回 8 个 (plane, target) 元组（顺序与旧版 t=0..7 一致）—— 传了 action
-    时返回 8 个 (plane, target, action)，见下。
-
-    P3-C：策略侧改成 PPO 后，增强必须**同时**置换动作与掩码（同一 D4 变换，
-    路线图 P3-C-b「置换引擎只一个真相源」）。action 为 int 时走这条：
-      · 棋盘动作（0..n²-1）：直接复用 apply_symmetry_batch 自带的 moves 通道
-        （flat 坐标，按 SYMMETRIES[t] 变换）—— 与平面/掩码同一次调用、同一
-        t，不另写变换代码；变换后动作天然仍落在变换后的合法掩码内；
-      · pass 槽（n²）：进引擎前夹成 -1（引擎对 -1 不做任何变换），出引擎再
-        还原 n²；
-      · action=None：返回 2 元组，与旧行为逐位一致（legacy 对照测试钉死）。
-    """
-    plane = np.asarray(plane)
-    ids = np.arange(8, dtype=np.int64)
-    # moves 占位（-1 = pass 不参与变换）；给了 action 时 8 路同入一个动作，
-    # 引擎按各自 t 变换后返回 moves_out
-    tfs = np.full(8, -1, dtype=np.int64)
-    if action is not None and int(action) < n * n:
-        tfs[:] = int(action)
-    planes_in = np.broadcast_to(plane, (8, plane.shape[0], n, n))
-    planes_out, moves_out = GoBoard.apply_symmetry_batch(planes_in, tfs, ids, n)
-
-    board_t = np.asarray(target[:n * n]).reshape(n, n)
-    tb_in = np.broadcast_to(board_t, (8, 1, n, n))
-    tb_out, _ = GoBoard.apply_symmetry_batch(tb_in, tfs, ids, n)  # (8,1,n,n)
-    pass_t = target[n * n]
-
-    # 一次批量构造 target：(8, n²+1) = 棋盘部分 flatten + 末尾 pass 列
-    tv = np.concatenate(
-        [tb_out[:, 0].reshape(8, n * n),
-         np.full((8, 1), pass_t, dtype=tb_out.dtype)], axis=1)
-
-    if action is None:
-        return [(np.ascontiguousarray(planes_out[i]), np.ascontiguousarray(tv[i]))
-                for i in range(8)]
-    return [(np.ascontiguousarray(planes_out[i]), np.ascontiguousarray(tv[i]),
-             (n * n if int(moves_out[i]) < 0 else int(moves_out[i])))
-            for i in range(8)]
-
-
-# --------------------------------------------------------------------------- #
-# TD (C+E) 价值标签
-# --------------------------------------------------------------------------- #
-def compute_td_target(players, root_values, score, t,
-                      td, td_steps, td_alpha_init, td_alpha_end):
-    """计算数据下标 t 处的价值标签 z（纯函数，selfplay/async 两处共享）。
-
-    players:     (n_total,) 每个数据位置执子方（±1）
-    root_values: (n_total,) 每个数据位置 MCTS 根价值（该位置 to_play 视角）
-    score:       终局分（黑-白，>0 黑胜）
-    t:           当前数据下标
-
-    返回 (z, z_raw, alpha)：
-      z_raw  = 终局胜负（t 处 player 视角, ±1/0）
-      r_soft = 旧位置软化标签 tanh(z_raw·(0.3+0.7·t/T))
-      td 关闭 → z = r_soft（与旧公式逐位一致，回归保证）
-      td 开启 → v_td = sign·root_values[t+td_steps]（越界回退 z_raw；sign 按
-                 players[t] vs players[t+td_steps]，兼容被跳过的无气 pass）
-                 alpha = td_alpha_init + (td_alpha_end-td_alpha_init)·t/T
-                 z = clip(alpha·v_td + (1-alpha)·r_soft, -1, 1)
-    """
-    player = players[t]
-    n_total = len(players)
-    if score > 0:
-        z_raw = 1.0 if player == 1 else -1.0
-    elif score < 0:
-        z_raw = -1.0 if player == 1 else 1.0
-    else:
-        z_raw = 0.0
-    T = max(n_total - 1, 1)
-    r_soft = float(np.tanh(z_raw * (0.3 + 0.7 * (t / T))))
-    if not td:
-        return r_soft, z_raw, 0.0
-    t2 = t + td_steps
-    if t2 >= n_total:
-        v_td = z_raw
-    else:
-        sign = 1.0 if players[t2] == player else -1.0
-        v_td = sign * float(root_values[t2])
-    alpha = td_alpha_init + (td_alpha_end - td_alpha_init) * (t / T)
-    z = float(np.clip(alpha * v_td + (1.0 - alpha) * r_soft, -1.0, 1.0))
-    return z, z_raw, alpha
-
 
 # --------------------------------------------------------------------------- #
 # 并行自对弈 worker
@@ -418,259 +255,6 @@ def _selfplay_worker(gid, model_path, args, result_queue):
     result_queue.put({'gid': gid, 'data': game_data, 'score': score})
 
 
-# --------------------------------------------------------------------------- #
-# 多进程结果收集与子进程收尾
-# --------------------------------------------------------------------------- #
-def _reap_processes(processes, join_timeout=5.0):
-    """收尾全部子进程：先 join(timeout)，仍存活的 terminate 后再无超时 join。
-
-    保证任何异常路径都不泄漏子进程，也不会被 join() 无限阻塞。
-    """
-    for p in processes:
-        p.join(timeout=join_timeout)
-    for p in processes:
-        if p.is_alive():
-            p.terminate()
-            p.join()
-
-
-def _poll_worker_results(result_queue, processes, on_result, gids=None,
-                         poll_timeout=0.5, dead_grace=1.0):
-    """带 timeout 轮询收集全部 worker 结果，交给 on_result 逐个处理。
-
-    processes 必须**全部已 start**。on_result 必填，每收一局调用一次。
-    gids 省略时按位置取 range(len(processes))；显式传入时长度必须与 processes
-    一致，否则直接 ValueError —— zip 会静默截断并让末尾 worker 永远不被监控。
-
-    get 超时后检查进程存活：只要有 worker「已退出却没交付结果」，先给队列
-    dead_grace 秒的宽限（容忍「进程已退出」与「管道数据可见」之间的竞态；
-    这是有界等待，最坏多等 dead_grace 秒，**不保证**挽回已丢失的 put），
-    仍无结果即判定崩溃并抛 RuntimeError —— 绝不无限阻塞。
-    """
-    if gids is None:
-        gids = range(len(processes))
-    else:
-        gids = list(gids)
-        if len(gids) != len(processes):
-            raise ValueError(
-                f"gids 长度 {len(gids)} 与进程数 {len(processes)} 不一致，"
-                f"拒绝静默截断（否则末尾 worker 永远不被监控）")
-    total = len(processes)
-    results = []
-    delivered = set()
-
-    while len(results) < total:
-        try:
-            result = result_queue.get(timeout=poll_timeout)
-        except queue.Empty:
-            # 还没死过（或已死的都交付过了）→ 继续等，绝不误报崩溃
-            dead = next(((p, gid) for p, gid in zip(processes, gids)
-                         if gid not in delivered and not p.is_alive()), None)
-            if dead is None:
-                continue
-            p, dead_gid = dead
-            try:
-                result = result_queue.get(timeout=dead_grace)
-            except queue.Empty:
-                raise RuntimeError(
-                    f"[selfplay] worker gid={dead_gid} 已退出（exitcode={p.exitcode}）"
-                    f"但未交付结果，判定为崩溃；已收集 {len(results)}/{total} 局"
-                ) from None
-        if 'error' in result:
-            raise RuntimeError(
-                f"[selfplay] worker gid={result.get('gid')} 内部异常：\n"
-                f"{result['error']}")
-        results.append(result)
-        delivered.add(result.get('gid'))
-        on_result(result)
-    return results
-
-
-def _run_parallel_workers(result_queue, processes, on_result, gids=None,
-                          poll_timeout=0.5, join_timeout=5.0, dead_grace=1.0):
-    """start → 带 timeout 轮询收集 → finally 收尾，整段不泄漏子进程。
-
-    只把**已成功 start** 的进程交给 _reap_processes：未 start 的进程 _popen
-    为 None，join() 会触发 stdlib 断言「can only join a started process」，
-    把真正的失败原因（高 --parallel-games 下的 EAGAIN / fd 耗尽）盖掉。
-    """
-    started = []
-    try:
-        for p in processes:
-            p.start()
-            started.append(p)
-        return _poll_worker_results(result_queue, started, on_result, gids,
-                                    poll_timeout, dead_grace)
-    finally:
-        _reap_processes(started, join_timeout)
-
-
-# --------------------------------------------------------------------------- #
-# 异步流水线队列收集
-# --------------------------------------------------------------------------- #
-def _pipeline_has_live_worker(pipeline):
-    """判定异步流水线是否还有可能继续产出：stop_event 未置位且任一 worker 存活。
-
-    只看 is_alive() 不够：stop() 置位 stop_event 后，仍在跑长对局的 worker 会继续
-    is_alive() 好一阵（run() 的 while 只在每局之间检查 stop_event），但它绝不会再 put
-    —— 继续等就是白等。两个条件任一不满足即视为「不再产出」。
-    """
-    if pipeline.stop_event.is_set():
-        return False
-    return any(w.is_alive() for w in pipeline.workers)
-
-
-def _ensure_async_pipeline(holder, args, model_path=None, onnx_model=None):
-    """按需构造并启动异步流水线，挂在 holder._pipeline 上，返回该流水线。
-
-    holder 是持有 `_pipeline` 属性的对象（生产传 main）。`getattr(..., None) is None`
-    才构造 —— 判据是「**本轮迭代还没有活着的流水线**」，不是「这个进程有没有建过」。
-
-    为什么必须能重建：stop() 会置位 `stop_event` 并回收 worker，而
-    `AsyncSelfPlayPipeline.start()` 只往 `self.workers` 里 append（不重置
-    `stop_event`、不清空列表）。所以同一个对象**无法**二次 start()：新 worker
-    一进 run() 的 while 就看到 stop_event 已置位而秒退。因此每轮迭代 stop 之后
-    必须由 `_shutdown_async_pipeline` 把引用置 None，这里在下一轮重新构造。
-    """
-    from src.selfplay.async_pipeline import AsyncSelfPlayPipeline
-
-    pipeline = getattr(holder, '_pipeline', None)
-    if pipeline is None:
-        pipeline = AsyncSelfPlayPipeline(
-            args, model_path=model_path, onnx_model=onnx_model)
-        pipeline.start()
-        holder._pipeline = pipeline
-    return pipeline
-
-
-def _shutdown_async_pipeline(holder):
-    """停止流水线并解挂，使下一轮迭代能重建。无流水线时为空操作。"""
-    pipeline = getattr(holder, '_pipeline', None)
-    if pipeline is None:
-        return
-    try:
-        pipeline.stop()
-    finally:
-        # 解挂是「下一轮重新构建」的前置条件：即使 stop() 自身抛错也必须置
-        # None，否则残留的半死流水线会被下一轮当成「已启动」而复用。
-        holder._pipeline = None
-
-
-def _drain_queue_into_buffer(data_queue, buffer, args, bs, n_actions, max_stall=120,
-                             alive_fn=None, max_wait=1800.0):
-    """从异步流水线数据队列收集到 buffer 达标，返回本轮 collected 局数。
-
-    AsyncDataQueue.get 超时会自行吞掉 queue.Empty 并返回 None。
-
-    max_stall 度量的是「连续无产出 **且** 无存活 worker 的空轮询次数」，不是「慢」。
-    仓库自己推荐的 19x19 / 400 sims 配置（见本文件 docstring）首局常需数分钟，
-    加上各 worker 首次加载模型，慢而活着是常态 —— 纯「队列空」预算会误杀
-    数小时的健康训练。
-
-    - alive_fn 给了且返回 True（还有 worker 存活）→ 空轮询计数**重置**并继续等；
-    - 只有计数达到 max_stall **且**（alive_fn is None 或 alive_fn() 为 False）
-      才抛 RuntimeError，并带 collected / len(buffer) / 阈值 / max_stall 诊断；
-    - alive_fn 为 None 时退化为纯「队列空」预算（仅适合已知无 worker 存活的场景，
-      如单测，或调用点在流水线 start() 之前）。真实调用点传
-      `_pipeline_has_live_worker`。
-
-    max_wait 是与存活判定**正交**的最后一道兜底（绝对无产出预算，默认 30 分钟）：
-    `SelfPlayWorker.run()` 的 `except Exception` 吞掉一切异常并无限重试
-    （`_play_one_game` 与 MCTS 构造都在该 try 内），所以「每局必失败」的错误
-    （--sims/--dir-alpha 等 MCTS 配置错误、规则层断言、MCTS 内 MemoryError）会让
-    worker 永远 is_alive()、永远不 put —— 此时 stall 恒被重置、上一条判据永远
-    不触发，等待退化成静默无限进行。只要有产出（哪怕很稀疏）就归零重计；
-    超过 max_wait 即抛 RuntimeError，与 worker 是否存活无关。传 None 关闭该上限。
-    """
-    target = args.batch_size * 20
-    collected = 0
-    stall = 0
-    silent_since = time.monotonic()
-    while len(buffer) < target:
-        item = data_queue.get(timeout=0.5)
-        if item:
-            _process_game_data(item['data'], item['score'], bs, n_actions, buffer, args)
-            collected += 1
-            stall = 0
-            silent_since = time.monotonic()
-            continue
-        # 还有活着的 worker → 视为「慢而非死」，重置空轮询预算继续等
-        if alive_fn is not None and alive_fn():
-            stall = 0
-        else:
-            stall += 1
-            if stall >= max_stall:
-                raise RuntimeError(
-                    f"[selfplay] 异步流水线连续 {stall} 次（≈{stall * 0.5:.0f}s）无产出且"
-                    f"无存活 worker，判定已停止：collected={collected} "
-                    f"len(buffer)={len(buffer)} / 目标 {target}（max_stall={max_stall}）。"
-                    f"请检查自对弈 worker 是否崩溃（模型加载失败/OOM/board 断言）"
-                    f"或流水线 stop() 是否已调用。")
-        silent = time.monotonic() - silent_since
-        if max_wait is not None and silent > max_wait:
-            raise RuntimeError(
-                f"[selfplay] 异步流水线已连续 {silent:.1f}s 一局都没产出"
-                f"（max_wait={max_wait}s）：worker 存活但无产出，判定已卡死 —— "
-                f"collected={collected} len(buffer)={len(buffer)} / 目标 {target}。"
-                f"存活信号可信不代表会出数据：SelfPlayWorker.run() 的 except "
-                f"Exception 会吞掉每局必失败的异常并无限重试（src/selfplay/async_pipeline.py），"
-                f"典型成因是 MCTS 配置错误（--sims/--dir-alpha 等）、规则层断言或 "
-                f"MCTS 内 MemoryError。请核对这些参数与 worker 的 stderr。")
-    return collected
-
-
-# --------------------------------------------------------------------------- #
-# 权重落盘
-# --------------------------------------------------------------------------- #
-def _save_checkpoint(ai, args, bs, it):
-    """按训练格式把当前权重落盘，返回**实际写入的路径**。
-
-    沿用既有命名规则：`args.out` 不以 `.pth` 结尾时补后缀。所以真实路径在
-    `--out models/az` 时是 `models/az.pth` —— 与 `args.out` 不是同一个文件，
-    返回真实路径而不是让调用方复用 `args.out`，收尾打印的「最佳权重」才是
-    磁盘上真实存在的那个。
-    """
-    out_path = args.out if args.out.endswith('.pth') else args.out + '.pth'
-    torch.save({"model": ai.model.state_dict(), "iter": it,
-                "board_size": bs, "args": vars(args)}, out_path)
-    return out_path
-
-
-def _finalize_checkpoint(ai, args, bs, it, best_path, saved_any):
-    """收尾保证「最佳权重」一定落盘，返回真实存在的路径。
-
-    buffer 从未攒到训练阈值（`train_epochs` 一次都没跑）时一个权重文件都不存在，
-    收尾却无条件打印「最佳权重: {best_path}」—— 下游 eval_elo.py 会拿到一个
-    打不开的路径。宁可在这种情况下把当前权重（此时是初始权重）存下来，也不能
-    宣称一个不存在的产物。
-
-    saved_any 为真说明途中已经存过，原样返回 `best_path`（不再写盘，避免覆盖
-    真正的最佳权重 —— 收尾这一刻的权重未必比最佳权重好）。
-    """
-    if saved_any:
-        return best_path
-    return _save_checkpoint(ai, args, bs, it)
-
-
-# --------------------------------------------------------------------------- #
-# 训练
-# --------------------------------------------------------------------------- #
-# β 自适应的硬夹紧边界（P3-C-c；路线图只给了更新式，未给边界值 —— 夹紧是防
-# exp 溢出的必要护栏，报告里标注为规格歧义，两值经测试钉死方向与生效）
-_KL_BETA_MIN = 1e-4
-_KL_BETA_MAX = 10.0
-
-
-def _standardize_advantage(adv, std_eps=1e-6):
-    """A 按 minibatch 标准化：(A - mean) / max(std, std_eps)（P3-C-c）。
-
-    std 夹紧防 0 除（全同批次 → 中心化后全 0 → 损失只剩 KL 项，不炸）。
-    std 用总体标准差（ddof=0）：样本标准差（ddof=1）在 batch=1 时是 NaN，
-    夹紧救不了 NaN。grad_accum>1 时优势标准化按**每个 micro-batch** 独立做
-    （数据加载是逐 micro-batch 切的），这是显式取舍，报告里说明。
-    """
-    return (adv - adv.mean()) / torch.clamp(adv.std(unbiased=False), min=std_eps)
-
 
 def _compute_advantage(z, v_old):
     """A = z - v_old，再按 minibatch 标准化（D13④ / 路线图 P3-C-c）。
@@ -682,97 +266,7 @@ def _compute_advantage(z, v_old):
     return _standardize_advantage(z.reshape(-1) - v_old.reshape(-1))
 
 
-def _importance_weight(logp_old, logq, w_max):
-    """B2 重要性权重 w = π_θold(action) / q(action)，双向截断到 [1/w_max, w_max]。
 
-    为什么要它（这是 2026-09-30 去 MCTS 之后才出现的问题）：采集的行为分布 q 是
-    「温度 + minimax 推演派生」的，而 PPO 的 ratio 两侧都是 π 族（不带温度）。
-    两者**不是同一个分布** —— q 里那份推演派生的伪概率根本不在策略族里。不修正
-    就是拿 off-policy 数据做 on-policy 的比值，偏差不报错、只表现为「训练不收敛
-    或收敛到奇怪的地方」。
-
-    三个细节，每个都有代价：
-      · 用 log 域算（`exp(logp_old - logq)`）而不是先 exp 再除：q 的尾部可以低到
-        1e-30，直接除会溢出/下溢成 inf/nan。
-      · **双向**截断：w>w_max 说明 q 采了 π 认为极不可能的动作（推演在骗人），
-        该降权；w<1/w_max 说明 q 压低了 π 的主峰，同样不可信。下限不截的话，
-        「几乎没被采到」的样本会拿到巨大的权重，单个样本就能主导一次更新。
-      · 截断而非丢弃：丢掉等于改了有效 batch（还与 buffer 容量、`--epochs`
-        的语义耦合）；截断把方差限制住，代价是引入一点偏差 —— 这是重要性采样
-        方差-偏差的标准取舍，`--importance-weight-max` 就是这个取舍点。
-    """
-    logw = logp_old.reshape(-1).float() - logq.reshape(-1).float()
-    hi = math.log(float(w_max))
-    return torch.exp(logw.clamp(-hi, hi))
-
-
-def _ppo_policy_loss(logits, mask, action, logp_old, adv, clip_eps, kl_coef,
-                     logq=None, w_max=20.0):
-    """B2 策略侧损失：L = -E[w·min(r·A, clip(r,1±ε)·A)] - β·KL_k1。
-
-    参数：
-      logits   (B, A_logits) 网络原始策略 logits（内部升 fp32 再掩码，
-                             防 autocast fp16 下 -inf/softmax 精度坑）
-      mask     (B, A_logits) bool 合法动作掩码（False处置 -inf → 概率 0）
-      action   (B,) long      采集时实际落子的动作
-      logp_old (B,)           log π_θold(action)（**不带温度**，buffer 常量 /
-                             停止梯度 —— ratio 与 KL 都锚定它）
-      adv      (B,)           已标准化优势（_standardize_advantage）
-      clip_eps / kl_coef      --ppo-clip / β（当前自适应值，非 argparse 初值）
-      logq     (B,) or None   log q(action)（行为分布）。给了就算 B2 权重
-      w_max    float          --importance-weight-max（w 的截断上下界倒数）
-
-    返回 (loss, stats)，stats = {'kl', 'clip_frac', 'entropy', 'w_mean', 'w_clip_frac'}
-    （detach 后的 float）。
-
-     B2（2026-09-30）：surrogate 的**两项都乘 w**，KL **不乘**。
-      - 乘 w：surrogate 估的是 E_{q}[w·min(...)]，正是 J(π_θ) 的无偏（截断后有偏）
-        估计。w 是常量（buffer 字段、无梯度），乘进 min 内部是对的 —— 不能先
-        平均再乘，两个 surrogate 分支的 min 是**逐样本**取的。
-      - 不乘 w：KL_k1 = mean(logp_old - logp_new) 是「把当前策略拉回**旧策略**」
-        的正则，锚点是 π_θold 而不是行为分布 q。乘上 w 会让它变成「拉回 q」——
-        q 里有推演派生的部分，那不是策略，拉回去就是在学一个非策略族的东西。
-        这是 B2 相对「两项都乘」的判断依据。
-    """
-    logits = logits.float()
-    mask = mask.to(torch.bool)
-    logp_new = F.log_softmax(logits.masked_fill(~mask, float('-inf')), dim=-1)
-    logp_new_a = logp_new.gather(1, action.view(-1, 1)).squeeze(1)
-    ratio = torch.exp(logp_new_a - logp_old)
-    if logq is None:
-        w = None
-        w_t = torch.ones_like(ratio)
-    else:
-        w = _importance_weight(logp_old, logq, w_max)
-        w_t = w
-    surr1 = ratio * adv
-    surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
-    loss = -(w_t * torch.min(surr1, surr2)).mean() \
-        - kl_coef * (logp_old - logp_new_a).mean()
-    with torch.no_grad():
-        probs = logp_new.exp()
-        # 掩码位置 logp=-inf → 先置 0 再乘（0·(-inf)=NaN），p 本身是 0，熵不受影响
-        logp_ent = torch.where(mask, logp_new, torch.zeros_like(logp_new))
-        # w_clip_frac 按**截断前**的 logw 判定：截断后 w 恰好**等于**上界/下界，
-        # 用 `w > W` 判会永远判不出「被截断」（w == W 不满足 >）。这正是统计量的
-        # 语义 —— 「多少样本真的被截断了」，不是「多少样本超过 W」。
-        if logq is None:
-            logw = torch.zeros_like(ratio)
-        else:
-            logw = logp_old.reshape(-1).float() - logq.reshape(-1).float()
-        hi = math.log(float(w_max))
-        stats = {
-            'kl': float((logp_old - logp_new_a).mean().item()),
-            'clip_frac': float(((ratio < 1.0 - clip_eps)
-                                | (ratio > 1.0 + clip_eps)).float().mean().item()),
-            'entropy': float((-(probs * logp_ent).sum(dim=-1).mean()).item()),
-            # w 的分布要看得见：w≡1 说明 π≈q（修正形同虚设），w 顶到上界说明
-            # 行为分布在系统性偏离策略族 —— 两者都该在日志里出现而不是静默。
-            'w_mean': float(w_t.mean().item()),
-            'w_clip_frac': float(((logw < -hi) | (logw > hi))
-                                 .float().mean().item()),
-        }
-    return loss, stats
 
 
 def _adapt_kl_coef(beta, kl_obs, kl_target):
@@ -1625,59 +1119,7 @@ def main():
             swanlab.log({"total_games": total_games, "final_iter": args.iters}, step=args.iters)
             swanlab.finish()
 
-def _process_game_data(game_data, score, bs, n_actions, buffer, args):
-    """处理一局自对弈数据（TD 价值标签 + 8 对称增强），加入 buffer。
 
-    2026-09-30（去 MCTS + B2）行契约：
-      输入行 **8 元组** (planes, action, logp_old, to_play, mc, v_collect, mask,
-      logq) —— 采集端 self_play_game / async _play_one_game 共用；
-      输出行 **7 元组** (planes, action, logp_old, z, v_old, mask, logq)：
-        z 由 compute_td_target 现算（index 3）；
-        v_old = **v_collect**（index 5）= 采集期 value 头的输出 = 标准 PPO 的
-          V_θ_old(s)。改造前这里是 MCTS 根价值；位置没变、语义变了 —— 无搜索
-          自博弈里 value 头是**唯一**价值源（TD 的终局分混合项仍在）；
-        logq = log q(action)（index 7），B2 重要性权重 w = π_θold/q 靠它。
-      旧 6 元组（无 logq）与更早的 5 元组一律拒收并提示。
-    增强时动作与掩码走 augment8 的同一 D4 置换（动作亦被置换，见 augment8）。
-    """
-    if game_data and len(game_data[0]) != 8:
-        raise ValueError(
-            f"采集行应为 8 元组 (planes, action, logp_old, to_play, mc, "
-            f"v_collect, mask, logq)，实得 {len(game_data[0])} 元组 —— "
-            f"旧 7 元组是 2026-09-30 之前的布局（去 MCTS 前无 logq），"
-            f"6 元组是 P3-C 的 buffer 布局，5 元组是 PPO 之前的采集布局"
-            f"（self_play_game / async _play_one_game 需同步升级）")
-    td = getattr(args, 'td', 0) == 1
-    td_steps = getattr(args, 'td_steps', 3)
-    td_ai = getattr(args, 'td_alpha_init', 0.2)
-    td_ae = getattr(args, 'td_alpha_end', 0.9)
-    players = np.asarray([row[3] for row in game_data])
-    v_collect = np.asarray([row[5] for row in game_data])
-    for mc_idx, row in enumerate(game_data):
-        planes, action = row[0], int(row[1])
-        logp_old, mask, logq = float(row[2]), row[6], float(row[7])
-        # 第 5 列的语义：MCTS 根价值 → 采集期 V_θ_old(s)。TD 公式一个字没改
-        # （compute_td_target 仍按 root_values 收），只是数据源换了。
-        z, _z_raw, _alpha = compute_td_target(
-            players, v_collect, score, mc_idx,
-            td, td_steps, td_ai, td_ae)
-        v_old = float(v_collect[mc_idx])
-        if isinstance(planes, tuple):
-            # V7: (spatial, global)。增强只作用于 spatial（贴目/规则是 D4 不变的
-            # 局级标量），global 原样跟着每一行走。buffer 行仍是 7 元组，
-            # 第一项是 (spatial, global) 元组 —— 训练循环按 b[0][0]/b[0][1] 解。
-            spatial, gfeat = planes
-            if getattr(args, 'no_augment', 0) == 1:
-                buffer.append(((spatial, gfeat), action, logp_old, z, v_old, mask, logq))
-            else:
-                for pl, mk, ac in augment8(spatial, mask, bs, action=action):
-                    buffer.append(((pl, gfeat), int(ac), logp_old, z, v_old, mk, logq))
-        else:
-            if getattr(args, 'no_augment', 0) == 1:
-                buffer.append((planes, action, logp_old, z, v_old, mask, logq))
-            else:
-                for pl, mk, ac in augment8(planes, mask, bs, action=action):
-                    buffer.append((pl, int(ac), logp_old, z, v_old, mk, logq))
 
 
 if __name__ == "__main__":
