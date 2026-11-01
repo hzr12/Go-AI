@@ -1,117 +1,127 @@
-""" 回归测试：`_sdpa` 的 scale 口径（唯一后端 = torch 内置 SDPA）。
+"""官方 TransformerAttentionBlock：SDPA scale = 1/√q_head_dim 恰好施加一次
 
 背景（2026-10-03 parity 排查）
 --------------------------------
-用官方 `b10c384` 权重做逐位对拍时，V7 的 value 输出与 KataGo 引擎差了约 300 倍，
-定位到根因是**注意力的 scale 被施加了两次**：
+用官方 b10c384 权重逐位对拍时，V7 的 value 输出与 KataGo 引擎差约 300 倍，
+根因是注意力的 scale 被施加了**两次**（q 预乘 1/√head_dim，SDPA 内部再乘
+一次 ⇒ logits 小 √head_dim 倍，softmax 被压平）。
 
-    q = self._heads(self.q(t)) * self.scale   # 预乘 1/sqrt(head_dim)
-    ctx = _sdpa(q, k, v, scale=self.scale)    # SDPA 内部再乘一次 1/sqrt(d)
-                                              # ⇒ logits 小 32 倍，softmax 被压平
+现在的官方实现（src/networks/katago_v7.py ``TransformerAttentionBlock.forward``）
+把 scale 以 ``scale=1.0 / math.sqrt(q_head_dim)`` 一次性传给
+``F.scaled_dot_product_attention``，调用侧不预乘。本文件用手写 reference
+attention（softmax(QKᵀ/√q_head_dim) + V；RMSNorm / 2D-RoPE / −inf 键屏蔽
+全部现场独立重推导，只复用模块权重）对拍钉死这条不变量：
 
-修复后：scale **只**从 `_sdpa` 的 `scale` 形参进入并透传给 SDPA，调用方不预乘。
+  1. 无 mask：模块输出 == 手写 reference（fp32，容差 1e-4）；
+  2. 部分 off-board mask：加性 −inf 键屏蔽路径同判；
+  3. 反向对照：scale 施加两次的「错误参考」必须**不**相等 ——
+     「恰好一次」不是碰巧。
 
-本文件钉住
-    1. `_sdpa` 真的尊重 `scale`（用非默认值，抓「scale 被忽略」的回归）
-    2. `scale=None` 保持 SDPA 原生默认 1/sqrt(d)
-    3. `_sdpa` 是 `F.scaled_dot_product_attention` 的纯透传（不再有第二套后端）
-    4. 端到端：V7 的 `MHSA.forward` 只施加**一次** 1/sqrt(head_dim)
+小输入即可：board 3×3、c_mid=192、6 头 ⇒ q_head_dim = 192/6 = 32。
 """
 import math
 import pathlib
 import sys
 
 import torch
-import torch.nn.functional as F
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import src.networks.backbone as bb  # noqa: E402
+from src.networks.katago_v7 import TransformerAttentionBlock  # noqa: E402
 
-B, HH, N, D = 2, 4, 9, 32
-SCALE = 1.0 / math.sqrt(D)
-
-
-def _qkv():
-    g = torch.Generator().manual_seed(1234)
-    return tuple(torch.randn(B, HH, N, D, generator=g) for _ in range(3))
+B, C, BOARD = 2, 192, 3
+HEADS, HEAD_DIM = 6, 32          # c_mid 192 / 6 头 = q_head_dim 32
+SCALE = 1.0 / math.sqrt(HEAD_DIM)
 
 
-def _reference(q, k, v, scale):
-    """手写参考实现：明确地只乘一次 scale。"""
-    w = ((q @ k.transpose(-2, -1)) * scale).softmax(dim=-1)
-    return w @ v
-
-
-def test_sdpa_honors_non_default_scale():
-    """ 抓住「SDPA 路径把 `scale` 入参忽略掉」的回归。
-
-    `F.scaled_dot_product_attention(...)` 若不接 `scale=`，无论调用方传什么都用
-    1/sqrt(d)。用一个明显不同的 scale 就能分辨。
-    """
-    q, k, v = _qkv()
-    weird = 0.1234
-    got = bb._sdpa(q, k, v, scale=weird)
-    torch.testing.assert_close(got, _reference(q, k, v, weird),
-                               rtol=1e-5, atol=1e-6)
-    default = bb._sdpa(q, k, v, scale=SCALE)
-    assert not torch.allclose(got, default, rtol=1e-3, atol=1e-4), \
-        'SDPA 路径忽略了 scale 参数'
-
-
-def test_scale_none_keeps_native_default():
-    """`scale=None` ⇒ 用 SDPA 原生默认（等价 1/sqrt(d)）。"""
-    q, k, v = _qkv()
-    got = bb._sdpa(q, k, v, scale=None)
-    torch.testing.assert_close(got, _reference(q, k, v, SCALE),
-                               rtol=1e-5, atol=1e-6)
-
-
-def test_sdpa_is_a_pure_passthrough():
-    """`_sdpa` 不许再叠一层缩放/温度 —— 必须与 torch 内置逐位相同。"""
-    q, k, v = _qkv()
-    for s in (None, SCALE, 0.1234):
-        torch.testing.assert_close(
-            bb._sdpa(q, k, v, scale=s),
-            F.scaled_dot_product_attention(q, k, v, scale=s),
-            rtol=0, atol=0)
-
-
-def test_v7_mhsa_scales_exactly_once():
-    """端到端不变量：V7 的 MHSA 只施加一次 1/sqrt(head_dim)。
-
-    修复前这条会失败（相对误差约 82%）—— V7 预乘了 q 却又让 SDPA 内部再乘一次。
-    这里同时构造「乘两次」的错误参考，钉死它不是碰巧相等。
-    """
-    from src.networks.katago_v7 import MHSA
-
+def _block():
     torch.manual_seed(7)
-    mhsa = MHSA(dim=HH * D, num_heads=HH).eval()
-    t = torch.randn(B, N, HH * D)
-    # N=9 ⇒ 3x3 的行列网格。位置编码只关心 (row, col)，与 N 的具体值无关。
-    grid = int(round(N ** 0.5))
-    assert grid * grid == N
-    pos = torch.stack(
-        torch.meshgrid(torch.arange(grid), torch.arange(grid), indexing='ij'),
-        dim=-1).reshape(1, N, 2).expand(B, N, 2).contiguous()
+    return TransformerAttentionBlock(
+        'sdpa_probe', C, {'learnable_rope': True}, 'silu',
+        pos_len=BOARD, num_heads=HEADS, kv_heads=HEADS,
+        q_head_dim=HEAD_DIM, value_head_dim=HEAD_DIM).eval()
 
-    c = HH * D
 
-    def _run(extra_scale):
-        qkv = mhsa.qkv(t)
-        q = mhsa._heads(qkv[..., :c])
-        k = mhsa._heads(qkv[..., c:2 * c])
-        v = mhsa._heads(qkv[..., 2 * c:])
-        q, k = mhsa.rope(q, pos), mhsa.rope(k, pos)
-        w = ((q @ k.transpose(-2, -1)) * mhsa.scale * extra_scale).softmax(-1)
-        return mhsa.out((w @ v).permute(0, 2, 1, 3).reshape(B, N, c))
+def _inputs(mask_holes=()):
+    g = torch.Generator().manual_seed(1234)
+    x = torch.randn(B, C, BOARD, BOARD, generator=g)
+    mask = torch.ones(B, 1, BOARD, BOARD)
+    for b, r, c in mask_holes:
+        mask[b, 0, r, c] = 0.0
+    return x, mask
 
+
+def _reference(block, x, mask, extra_scale=1.0):
+    """手写 reference attention：独立重推导 norm/rope/投影/scale/softmax。
+
+    只复用模块的**权重**（q/k/v/out_proj、norm1.weight、rope_freqs），
+    数学现场重写 —— 否则就验不住 forward 本身。
+    """
+    b, c, h, w = x.shape
+    s = h * w
+    x2 = x.reshape(b, c, s).permute(0, 2, 1)                       # (B,S,C)
+    rms = (x2.pow(2).mean(-1, keepdim=True) + block.norm1.eps).rsqrt()
+    xn = x2 * rms * block.norm1.weight
+    q = block.q_proj(xn).view(b, s, HEADS, HEAD_DIM)
+    k = block.k_proj(xn).view(b, s, HEADS, HEAD_DIM)
+    v = block.v_proj(xn).view(b, s, HEADS, HEAD_DIM)
+
+    # 2D RoPE：angles = col·freq[...,0] + row·freq[...,1]，旋转对 (2j, 2j+1)
+    freqs = block.rope_freqs.float()                               # (H,P,2)
+    idx = torch.arange(s, dtype=torch.float32)
+    col = (idx % BOARD).view(-1, 1, 1)                             # x
+    row = torch.div(idx, BOARD, rounding_mode='floor').view(-1, 1, 1)  # y
+    ang = col * freqs[None, :, :, 0] + row * freqs[None, :, :, 1]  # (S,H,P)
+    cos, sin = ang.cos()[None], ang.sin()[None]                    # (1,S,H,P)
+
+    def rope(t):
+        t0, t1 = t[..., 0::2], t[..., 1::2]
+        return torch.stack((t0 * cos - t1 * sin, t0 * sin + t1 * cos),
+                           dim=-1).flatten(-2)
+
+    q = rope(q).permute(0, 2, 1, 3)                                # (B,H,S,D)
+    k = rope(k).permute(0, 2, 1, 3)
+    v = v.permute(0, 2, 1, 3)
+
+    logits = q @ k.transpose(-2, -1)
+    if mask is not None:
+        logits = logits.masked_fill(mask.reshape(b, 1, 1, s) == 0,
+                                    float('-inf'))
+    attn = (logits * (SCALE * extra_scale)).softmax(dim=-1)
+    ctx = attn @ v                                                 # (B,H,S,D)
+    ctx = ctx.permute(0, 2, 1, 3).reshape(b, s, HEADS * HEAD_DIM)
+    return block.out_proj(ctx).permute(0, 2, 1).reshape(b, c, h, w)
+
+
+def test_sdpa_matches_reference_attention_fp32():
+    """无 mask：SDPA(scale=1/√32) 与手写 reference 一致（fp32，容差 1e-4）。"""
+    block, (x, _mask) = _block(), _inputs()
     with torch.no_grad():
-        got = mhsa(t, pos)
-        once = _run(1.0)
-        twice = _run(mhsa.scale)
+        got = block(x)
+        ref = _reference(block, x, None)
+    assert got.shape == ref.shape == (B, C, BOARD, BOARD)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
 
-    torch.testing.assert_close(got, once, rtol=1e-4, atol=1e-5)
+
+def test_sdpa_matches_reference_with_offboard_mask():
+    """部分 off-board：加性 −inf 键屏蔽与 reference 的 masked_fill 同判。"""
+    holes = ((0, 0, 0), (0, 2, 2), (1, 1, 1))
+    block, (x, mask) = _block(), _inputs(holes)
+    assert bool((mask == 0).any()), '前提：mask 确实挖了洞'
+    with torch.no_grad():
+        got = block(x, mask=mask)
+        ref = _reference(block, x, mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_scale_is_applied_exactly_once():
+    """反向对照：scale 施加两次的错误参考必须与真实输出**不**一致。"""
+    block, (x, _mask) = _block(), _inputs()
+    with torch.no_grad():
+        got = block(x)
+        once = _reference(block, x, None, extra_scale=1.0)
+        twice = _reference(block, x, None, extra_scale=SCALE)
+    torch.testing.assert_close(got, once, rtol=1e-4, atol=1e-4)
     assert not torch.allclose(got, twice, rtol=1e-2, atol=1e-2), \
-        '1/sqrt(head_dim) 被施加了两次'
+        '1/√q_head_dim 疑似被施加了两次'

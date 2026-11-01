@@ -310,7 +310,7 @@ def v7_peak_activation_bytes(batch, *, n_layers, heads, tokens, elem_size=2):
 
     这是**无 checkpoint** 口径：每样本每层 ``heads × T × T × elem_size``。
 
-    假设**完整注意力**（V7 的 `MHSA` 确实如此）：若将来给它加了窗口，
+    假设**完整注意力**（V7 的注意力块确实如此）：若将来给它加了窗口，
     这个估算会**高估**，届时必须改成 ``T_window``。高估的方向是安全的
     （宁可少报 batch 也不要 OOM 一次）。
     """
@@ -363,7 +363,7 @@ def v7_batch_memory_advice(args, logger, device, *, n_layers, heads, tokens,
             "  估算       = %.1f GB（batch=%d，%s）\n"
             "  可用预算   = %.1f GB（设备总量 %.1f GB × --max-gpu-memory %.2f）\n"
             "  ⇒ 需要 --batch-size %d 以下\n"
-            " **调小 --attn-window 没用**：V7 的 MHSA 没有窗口参数"
+            " **调小 --attn-window 没用**：V7 的注意力没有窗口参数"
             "（该旗标只对 12 通道路径有意义，而它同样没接进建网）。\n"
             " 也别指望 --gradient-accumulation-steps：它只改有效 batch，"
             "不降**每卡**的瞬时显存。\n"
@@ -963,7 +963,7 @@ def _locate_overflow(optimizer, logger, max_report=3, phase='unscale 后',
                     "（默认 1.0，无补偿）与 --value-lr-mult（默认 5.0）")
     if any(not b[4] for b in bad):
         logger.warning("[fp16] 溢出涉及 backbone/policy —— 优先下调 --lr。"
-                    "**不要**去调 --attn-window：V7 的 MHSA 没有窗口参数"
+                    "**不要**去调 --attn-window：V7 的注意力没有窗口参数"
                     "（该旗标只对 12 通道路径有意义，而它同样没接进建网，"
                     "见 main() 里 V7 的 attn-window 提示与 "
                     "tests/test_no_aicpu_ops_in_startup_check.py）。"
@@ -4108,10 +4108,11 @@ def main():
     _v7_lossf = build_v7_stage1_loss(
         action_size=args.board_size * args.board_size + 1).to(device)
     # 启动前就把注意力显存算清楚（batch 3000 ⇒ 68.8 GB，真机实测 64 GB）。
-    # 仅 nbt 有 MHSA；conv 网全卷积（激活显存小一个量级），无需该提示。
+    # 仅 nbt 有注意力块（TransformerAttentionBlock）；conv 网全卷积
+    # （激活显存小一个量级），无需该提示。注意力层数 = block 数 × 内层数
+    # （每个内层 attn 各算一张完整注意力矩阵），与 cfg 直接对账。
     if is_main and args.arch == 'nbt':
-        from src.networks.katago_v7 import MHSA as _MHSA
-        _n_att = sum(1 for m in model.modules() if isinstance(m, _MHSA))
+        _n_att = _eff_cfg['num_blocks'] * _eff_cfg['num_inner_blocks']
         v7_batch_memory_advice(
             args, logger, device, n_layers=_n_att,
             heads=NBT_TF_CFG['num_heads'],
@@ -5052,7 +5053,7 @@ def main():
                 logger.error("window 注意力在 19x19 上把 batch 展开为 B*361，显存增长很快。")
                 logger.error(
                     "建议减小 --batch-size。%s",
-                    " **V7 不要指望 --attn-window**：它的 MHSA 没有窗口参数，"
+                    " **V7 不要指望 --attn-window**：它的注意力没有窗口参数，"
                     "该旗标对 V7 完全无效（显存全在 361² 的完整注意力矩阵上）。"
                     "要更大的有效 batch 请用 --gradient-accumulation-steps。"
                     if _v7_on else

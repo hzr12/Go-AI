@@ -45,7 +45,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.networks.backbone import RMSNorm, _sdpa
+from src.networks.backbone import RMSNorm
 
 # --------------------------------------------------------------------------- #
 # 配置：官方 b10c384h6nbttflrs（modelconfigs.py:1637）+ 参数量锚点。
@@ -117,7 +117,7 @@ SHORTTERM_SCORE_ERROR_MULTIPLIER = 30.0
 # 初始化
 # --------------------------------------------------------------------------- #
 def _trunc_normal_(tensor, std):
-    """±3σ 截断（仅 legacy MHSA 段沿用 HEAD 语义；官方路径用 init_weights ±2σ）。"""
+    """±3σ 截断（_ScaledLinear/_ScaledConv2d 的 HEAD 时代初始化语义；官方路径用 init_weights ±2σ）。"""
     with torch.no_grad():
         nn.init.trunc_normal_(tensor, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
 
@@ -278,7 +278,7 @@ class TransformerAttentionBlock(nn.Module):
         """官方 compute_learnable_rope_cos_sin：angles = col·f0 + row·f1。
 
         （freq0 配 x=列、freq1 配 y=行；与官方 desc.cpp 对拍过的约定，
-        HEAD 旧 RoPE2D.forward 代码同此——迁移 rope_freqs 无需轴交换。）
+        旧 inner.* 实现的 forward 代码同此——迁移 rope_freqs 无需轴交换。）
         """
         s_idx = torch.arange(seq_len, device=device, dtype=torch.float32)
         s_y = torch.div(s_idx, self.pos_len, rounding_mode='floor')  # 行
@@ -740,178 +740,6 @@ class ScorebeliefHead(nn.Module):
         h = self.linear3(h)
         h = self.linear4(h)
         return h
-
-
-# --------------------------------------------------------------------------- #
-# legacy 段：HEAD 时代的 RoPE2D + MHSA（原样保留）
-# --------------------------------------------------------------------------- #
-# scripts/train_sft.py 与 tests/test_mhsa_qkv_fusion / test_sdpa_scale_consistency
-# 仍 import 本文件的 MHSA；官方 b10 路径不使用这两个类（NbtTfNet 用上面的
-# TransformerAttentionBlock）。代码与 HEAD 逐字一致，仅修正 RoPE2D docstring
-# 里的公式笔误（forward 代码才是真语义）。
-class RoPE2D(nn.Module):
-    """2D 可学习旋转位置编码。
-
-    参数形状 ``(H, head_dim//2, 2)``：逐**头**、逐**旋转对**、逐**坐标轴**一个
-    频率。棋盘上第 ``(r, c)`` 个 token 的第 ``j`` 个旋转对的角度是
-
-        angle = freq[h, j, 0] · c + freq[h, j, 1] · r
-
-    （**freq0 配列、freq1 配行** —— 与官方 desc.cpp computeRopeCosSin 一致；
-    早期版本类 docstring 写反成 freq0·r+freq1·c，是笔误，forward 代码为准。）
-
-    于是 ``q``/``k`` 的第 ``(2j, 2j+1)`` 两个分量被这个角度旋转。注意力分数
-    只依赖 ``q·k``，而该内积对 ``(r,c)`` 的依赖化为**相对位移**的函数 ——
-    这正是 RoPE 的平移等变性。
-
-    频率初值 ``exp(uniform(log 1/50, log 1))``：最长波长跨约 50 格、最短约 1 格。
-    """
-
-    def __init__(self, num_heads, head_dim):
-        super().__init__()
-        if head_dim % 2 != 0:
-            raise ValueError('head_dim 必须为偶数（旋转按 (2j, 2j+1) 成对）')
-        self.num_heads = int(num_heads)
-        self.head_dim = int(head_dim)
-        self.num_pairs = self.head_dim // 2
-        self.freq = nn.Parameter(torch.empty(self.num_heads, self.num_pairs, 2))
-
-    def initialize(self):
-        log_min, log_max = math.log(ROPE_INIT_MIN), math.log(ROPE_INIT_MAX)
-        with torch.no_grad():
-            vals = torch.exp(torch.empty(self.num_heads, self.num_pairs, 2)
-                             .uniform_(log_min, log_max))
-            self.freq.copy_(vals * torch.tensor([1.0, -1.0])
-                            .expand_as(vals).contiguous())
-        return self
-
-    @staticmethod
-    def _rotate(x, cos, sin):
-        """把 ``x`` 的相邻分量对按 ``(cos, sin)`` 旋转。"""
-        x1 = x[..., 0::2]
-        x2 = x[..., 1::2]
-        return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos),
-                           dim=-1).flatten(-2)
-
-    def forward(self, x, pos):
-        """x: ``(B, Hh, N, head_dim)``；``pos``: ``(B, N, 2)`` 整数，**``(行, 列)``**。
-
-         ``freq[..., 0]`` 乘的是**列**，``freq[..., 1]`` 乘的是**行** ——
-        与 ``pos`` 的 ``(行, 列)`` 顺序**相反**，这不是笔误。
-
-        官方 ``desc.cpp`` 的 ``TransformerAttentionDesc::computeRopeCosSin``：
-
-            float freqX = ropeFreqs[(h * numPairs + p) * 2 + 0];
-            float freqY = ropeFreqs[(h * numPairs + p) * 2 + 1];
-            ...
-                float angle = (float)x * freqX + (float)y * freqY;
-
-        即 **第 0 个频率配 x（列）、第 1 个配 y（行）**。而 ``desc.cpp`` 里紧邻的
-        注释说「前 numPairsPerDim 对是 height、接着是 width」—— 那句描述的是
-        **非learnable（固定 theta）分支**，其 ``emb = cat([y*freqs, x*freqs])``
-        顺序与 learnable 分支**相反**。照那句注释写 learnable 分支就会写反。
-        """
-        b, _, n, d = x.shape
-        if d != self.head_dim:
-            raise ValueError(f'head_dim 不符：传入 {d}，本层 {self.head_dim}')
-        pos = pos.to(device=x.device, dtype=x.dtype).reshape(b, n, 2)
-        row = pos[:, None, :, 0:1]                     # y
-        col = pos[:, None, :, 1:2]                     # x
-        f = self.freq.to(x.dtype)                      # (Hh, pairs, 2)
-        ang = (f[None, :, :, 0].unsqueeze(2) * col     # freqX * x
-               + f[None, :, :, 1].unsqueeze(2) * row)  # freqY * y
-        return self._rotate(x, ang.cos(), ang.sin())
-
-
-class MHSA(nn.Module):
-    """多头自注意力，``head_dim = dim / num_heads``（legacy，原样保留）。
-
-    ``scale`` 由 ``_sdpa`` 透传给 SDPA（``q`` 不预乘）。
-
-    **q/k/v 合成（训练侧优化）**：内部只存一个 ``qkv`` 权重（一次 GEMM），但
-    ``state_dict()`` 仍以 ``q/k/v`` 三个键对外暴露。因此：
-      - 旧 checkpoint（``attn.q/k/v.weight``）可直接 ``load_state_dict``；
-      - ``katago_export.py`` 读的三个键不变，导出的 .bin.gz 与合成前**逐字节相同**；
-      - ``named_parameters()`` 的键是 ``qkv``，``state_dict()`` 的键是 ``q/k/v``。
-    """
-
-    def __init__(self, dim, num_heads, attn_dropout=0.0):
-        super().__init__()
-        if dim % num_heads != 0:
-            raise ValueError(f'dim {dim} 必须被 num_heads {num_heads} 整除'
-                             f'（head_dim 要落在主流 kernel 的支持集 {{16,32,64}}）')
-        self.dim = int(dim)
-        self.num_heads = int(num_heads)
-        self.head_dim = self.dim // self.num_heads
-        self.scale = 1.0 / math.sqrt(self.head_dim)
-        self.qkv = _ScaledLinear(self.dim, 3 * self.dim, bias=False)
-        self.out = _ScaledLinear(self.dim, self.dim, bias=False)
-        self.rope = RoPE2D(self.num_heads, self.head_dim)
-        self.attn_dropout = float(attn_dropout)
-
-    def initialize(self, scale=1.0, gain=GAIN_SILU):
-        std = scale * gain / math.sqrt(self.dim)
-        with torch.no_grad():
-            for i, _name in enumerate(('q', 'k', 'v')):
-                _trunc_normal_(self.qkv.weight[i * self.dim:(i + 1) * self.dim], std)
-        self.out.initialize(scale=scale, gain=gain)
-        self.rope.initialize()
-        return self
-
-    def _heads(self, t):
-        """``(B,N,C)`` → ``(B,Hh,N,head_dim)``。"""
-        b, n, _ = t.shape
-        return t.reshape(b, n, self.num_heads, self.head_dim) \
-                .permute(0, 2, 1, 3).contiguous()
-
-    def forward(self, t, pos):
-        """``t``: ``(B, N, C)`` token 序列；``pos``: ``(B, N, 2)`` 行列坐标。"""
-        b, n, c = t.shape
-        qkv = self.qkv(t)
-        q = self._heads(qkv[..., :c])
-        k = self._heads(qkv[..., c:2 * c])
-        v = self._heads(qkv[..., 2 * c:])
-        q = self.rope(q, pos)
-        k = self.rope(k, pos)
-        ctx = _sdpa(q, k, v, dropout_p=self.attn_dropout, scale=self.scale)
-        return self.out(ctx.permute(0, 2, 1, 3).reshape(b, n, c))
-
-    # ---- state_dict 兼容：内部 qkv，对外 q/k/v ---------------------------- #
-    def _split_qkv(self, fused):
-        """``(3*dim, dim)`` → 三个 ``(dim, dim)``（view，不拷贝）。"""
-        d = self.dim
-        return fused[:d], fused[d:2 * d], fused[2 * d:3 * d]
-
-    def state_dict(self, *args, **kwargs):
-        """对外吐字典时把 ``qkv.weight`` 展开成三个 ``q/k/v.weight``。
-
-        ⚠ 两个坑，都是真机 Linux / torch 2.1.0 上踩出来的：
-        1. **不能用** ``register_state_dict_post_hook``：torch ≥2.2 才有；
-        2. **也不能只覆写** ``_save_to_state_dict``：``nn.Module.state_dict``
-           先父模块再递归子模块，pop 不到键。
-        只能在 ``state_dict()`` 这一层整体收口。
-        """
-        destination = super().state_dict(*args, **kwargs)
-        prefix = kwargs.get('prefix')
-        if prefix is None:
-            prefix = args[1] if len(args) > 1 else ''
-        key = prefix + 'qkv.weight'
-        if key not in destination:
-            return destination
-        fused = destination.pop(key)
-        for name, part in zip(('q', 'k', 'v'), self._split_qkv(fused)):
-            destination[prefix + name + '.weight'] = part.detach().clone()
-        return destination
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        """反向：见到旧的 ``q/k/v`` 三键就拼回 ``qkv`` 再交父类加载。"""
-        parts = [state_dict.get(prefix + n + '.weight') for n in ('q', 'k', 'v')]
-        qkv_key = prefix + 'qkv.weight'
-        if qkv_key not in state_dict and all(p is not None for p in parts):
-            state_dict[qkv_key] = torch.cat([p.detach() for p in parts], dim=0)
-            for n in ('q', 'k', 'v'):
-                state_dict.pop(prefix + n + '.weight', None)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 # --------------------------------------------------------------------------- #

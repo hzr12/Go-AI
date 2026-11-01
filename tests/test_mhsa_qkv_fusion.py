@@ -1,257 +1,133 @@
-"""MHSA 的 q/k/v 合成：前向等价 + 对外契约不变
+"""官方 blockstack 注意力：q/k/v/out_proj 分离投影，全网无融合 qkv
 
 背景
 ----
-V7 的 dim=128，MHSA 里 q/k/v 各是一个 ``Linear(128,128)``。M 极小，
-每个 GEMM 几乎全部时间花在 ACL 启动开销上。11 block × 2 inner = 22 处，
-每处三次启动。合成成一个 ``Linear(128,384)`` 后每处只剩一次启动。
+官方 b10c384h6nbttflrs 的注意力只存在于 ``TransformerAttentionBlock``：
+q/k/v/out_proj 四个独立 ``Linear``（全部 bias=False）+ 块内自足的
+``rope_freqs`` 参数。HEAD 时代训练侧的融合 qkv（单个 ``Linear(3d, d)``
+一次 GEMM）实现已从 src/networks/katago_v7.py 删除。
 
-合成**只发生在训练时的前向组织**。对外契约一律不变：
+本文件钉住官方结构的三条契约（破坏任何一条，症状都是「导出 .bin 缺键 /
+引擎加载失败」这类离现场很远的故障）：
 
-  1. ``state_dict()`` 仍给 ``attn.q/k/v.weight`` 三个键（所以导出器
-     ``katago_export.py:268-270`` 读的键没变、``.bin.gz`` 逐字节相同）；
-  2. 旧 checkpoint 的三键能直接 ``load_state_dict``（``strict=True``）；
-  3. ``named_parameters()`` 是 ``qkv``。
-
-这些是**契约**，不是实现细节：一旦破坏，症状是「引擎加载失败」或
-「resume 崩」，而且往往离现场很远。所以逐条钉住。
+  1. 全网 ``state_dict()`` / ``named_parameters()`` 不含任何 ``qkv`` 键；
+  2. 每个内层注意力块恰有 4 个投影矩阵 —— 键形
+     ``blocks.N.blockstack.{2i}.{q,k,v,out}_proj.weight``，共
+     10 block × 2 inner × 4 = 80 个；奇数位是 FFN 块（SwiGLU 三 Linear）；
+  3. 参数总量不变：``NBT_TF_CFG['params_total']`` = 10,576,501。
 """
 
-import math
-
 import torch
-import torch.nn as nn
 
+from src.networks.backbone import RMSNorm
 from src.networks.katago_v7 import (
-    MHSA,
     NBT_TF_CFG,
-    RoPE2D,
-    _ScaledLinear,
-    _sdpa,
+    TransformerAttentionBlock,
+    TransformerFFNBlock,
     build_katago_v7_net,
 )
 
-
-DIM, HEADS, N_BLOCKS, INNER = 192, 6, 10, 2
-
-
-class _OldMHSA(nn.Module):
-    """合成前的原始实现：三个独立 ``Linear``，作为前向等价的参照物。"""
-
-    def __init__(self, dim=DIM, num_heads=HEADS, attn_dropout=0.0):
-        super().__init__()
-        self.dim, self.num_heads = int(dim), int(num_heads)
-        self.head_dim = self.dim // self.num_heads
-        self.scale = 1.0 / math.sqrt(self.head_dim)
-        self.q = _ScaledLinear(self.dim, self.dim, bias=False)
-        self.k = _ScaledLinear(self.dim, self.dim, bias=False)
-        self.v = _ScaledLinear(self.dim, self.dim, bias=False)
-        self.out = _ScaledLinear(self.dim, self.dim, bias=False)
-        self.rope = RoPE2D(self.num_heads, self.head_dim)
-        self.attn_dropout = float(attn_dropout)
-
-    def _heads(self, t):
-        b, n, _ = t.shape
-        return t.reshape(b, n, self.num_heads, self.head_dim) \
-                .permute(0, 2, 1, 3).contiguous()
-
-    def forward(self, t, pos):
-        b, n, c = t.shape
-        q = self._heads(self.q(t))
-        k = self._heads(self.k(t))
-        v = self._heads(self.v(t))
-        q = self.rope(q, pos)
-        k = self.rope(k, pos)
-        ctx = _sdpa(q, k, v, dropout_p=self.attn_dropout, scale=self.scale)
-        return self.out(ctx.permute(0, 2, 1, 3).reshape(b, n, c))
-
-
-def _inputs(b=3, n=11, dim=DIM, seed=0):
-    g = torch.Generator().manual_seed(seed)
-    t = torch.randn(b, n, dim, generator=g)
-    pos = torch.stack([
-        torch.randint(0, 19, (b, n), generator=g).float(),
-        torch.randint(0, 19, (b, n), generator=g).float(),
-    ], -1)
-    return t, pos
+N_BLOCKS = NBT_TF_CFG['num_blocks']        # 10
+INNER = NBT_TF_CFG['num_inner_blocks']     # 2
 
 
 # --------------------------------------------------------------------------- #
-# 1. 前向等价 —— 合成是纯优化，数值必须逐位相同
+# 1. 全网无融合 qkv
 # --------------------------------------------------------------------------- #
-def test_fused_forward_is_bitwise_identical():
-    """fused MHSA 与三个独立 Linear 的输出必须**逐位**相同（不是 allclose）。"""
-    torch.manual_seed(0)
-    fused = MHSA(DIM, HEADS).eval()
-    old = _OldMHSA(DIM, HEADS).eval()
-
-    # 顺便验证「对外是 q/k/v 三键」：旧结构能无缺口地吃下新 state_dict
-    missing, unexpected = old.load_state_dict(fused.state_dict(), strict=False)
-    assert not missing and not unexpected, (missing, unexpected)
-
-    t, pos = _inputs()
-    with torch.no_grad():
-        y_fused = fused(t, pos)
-        y_old = old(t, pos)
-    assert y_fused.shape == y_old.shape == (3, 11, DIM)
-    assert torch.equal(y_fused, y_old), (
-        '前向不再逐位相同：最大差 %.3e'
-        % (y_fused - y_old).abs().max().item())
-
-
-def test_fused_chunk_is_view_not_copy():
-    """切 q/k/v 只能切出 view；否则每次前向多一次 384×N 的拷贝，收益全吐回去。"""
-    net = MHSA(DIM, HEADS)
-    fused = net.qkv.weight
-    assert fused.shape == (3 * DIM, DIM)
-    base = fused.untyped_storage().data_ptr()
-    q, k, v = net._split_qkv(fused)
-    for part in (q, k, v):
-        assert part.shape == (DIM, DIM)
-        # 注意比较 **storage** 而不是 data_ptr：k/v 段有偏移，data_ptr 必然不同，
-        # 但它们必须仍与 qkv 共用同一块 storage（即是 view 而非拷贝）。
-        assert part.untyped_storage().data_ptr() == base, '切出了拷贝'
-
-
-# --------------------------------------------------------------------------- #
-# 2. 对外契约：state_dict 键名不变（导出与旧 ckpt 都靠它）
-# --------------------------------------------------------------------------- #
-def test_state_dict_still_exposes_qkv_split_keys():
-    """``state_dict()`` 必须给 q/k/v 三键，且**不含** qkv。"""
-    sd = MHSA(DIM, HEADS).state_dict()
-    for nm in ('q', 'k', 'v', 'out'):
-        assert nm + '.weight' in sd, (nm, sorted(sd))
-    assert not [k for k in sd if 'qkv' in k], sorted(sd)
-    # q/k/v 三段合起来才是那个 3*dim 的 qkv
-    assert sum(sd[nm + '.weight'].shape[0] for nm in ('q', 'k', 'v')) == 3 * DIM
-
-
-def test_state_dict_split_keys_are_not_aliased():
-    """三个键不能别名同一块 storage，否则 load 进去会互相污染。"""
-    sd = MHSA(DIM, HEADS).state_dict()
-    ptrs = {sd[n + '.weight'].untyped_storage().data_ptr() for n in ('q', 'k', 'v')}
-    assert len(ptrs) == 3, 'q/k/v 三个切片共享了 storage'
-
-
-def test_whole_net_param_count_and_key_count_unchanged():
-    """官方结构重写后：全网不含 qkv；分离投影 q/k/v_proj 每块 2 内层 × 3 键。"""
+def test_no_fused_qkv_anywhere():
+    """state_dict 与 named_parameters 一律无 qkv 键（融合 qkv 已删除）。"""
     net = build_katago_v7_net()
-    n = sum(p.numel() for p in net.parameters())
-    assert n == NBT_TF_CFG['params_total'], '%d != %d' % (n, NBT_TF_CFG['params_total'])
-
-    sd = net.state_dict()
-    assert not [k for k in sd if 'qkv' in k], '对外不该出现 qkv 键'
-    split = [k for k in sd
-             if any(k.endswith('.%s_proj.weight' % nm) for nm in ('q', 'k', 'v'))]
-    assert len(split) == N_BLOCKS * INNER * 3, len(split)
-
-
-def test_named_parameters_exposes_qkv():
-    """MHSA 模块内部 named_parameters() 是 qkv（融合存储）。
-
-    ⚠ 2026-10-31 官方结构重写后：trunk 用官方 TransformerAttentionBlock
-    （分离 q/k/v_proj），全网不再含 MHSA/qkv —— 这条只测 MHSA 模块本身，
-    并反向钉住「全网无 qkv」。
-    """
-    m = MHSA(DIM, HEADS)
-    keys = [n for n, _ in m.named_parameters() if 'qkv' in n]
-    assert len(keys) == 1, keys
-    net = build_katago_v7_net()
+    assert not [k for k in net.state_dict() if 'qkv' in k]
     assert not [n for n, _ in net.named_parameters() if 'qkv' in n]
 
 
 # --------------------------------------------------------------------------- #
-# 3. 旧 checkpoint 兼容（--resume / --model）
+# 2. 官方布局：偶数位 attn（4 投影）、奇数位 ffn（SwiGLU）
 # --------------------------------------------------------------------------- #
-def test_legacy_three_key_checkpoint_loads_strict():
-    """旧 ckpt（只有 q/k/v）灌进新结构必须 strict=True 通过且逐位一致。"""
+def test_every_inner_attention_has_four_split_projections():
+    """每内层注意力块 4 个投影矩阵；总数 = N_BLOCKS × INNER × 4 = 80。"""
+    net = build_katago_v7_net()
+    sd = net.state_dict()
+
+    proj = [k for k in sd
+            if any(k.endswith('.%s_proj.weight' % p)
+                   for p in ('q', 'k', 'v', 'out'))]
+    assert len(proj) == N_BLOCKS * INNER * 4, len(proj)
+    assert len(proj) == 80, len(proj)
+
+    for n in range(N_BLOCKS):
+        for j in range(INNER):
+            attn_i, ffn_i = 2 * j, 2 * j + 1
+            for p in ('q', 'k', 'v', 'out'):
+                key = 'blocks.%d.blockstack.%d.%s_proj.weight' % (n, attn_i, p)
+                assert key in sd, key
+            for ffn_key in ('ffn_linear1.weight', 'ffn_linear_gate.weight',
+                            'ffn_linear2.weight', 'norm.weight'):
+                key = 'blocks.%d.blockstack.%d.%s' % (n, ffn_i, ffn_key)
+                assert key in sd, key
+
+
+def test_attention_block_shapes():
+    """q/k/v/out_proj 形状 = 官方 b10：6 头 × q_head_dim 32（192/6=32）。"""
+    net = build_katago_v7_net()
+    stack = net.blocks[0].blockstack
+    assert isinstance(stack[0], TransformerAttentionBlock)
+    assert isinstance(stack[1], TransformerFFNBlock)
+    attn = stack[0]
+    assert (attn.num_heads, attn.kv_heads) == (6, 6)
+    assert attn.q_head_dim == attn.value_head_dim == 32
+
+    c_mid = NBT_TF_CFG['nbt_mid']              # 192
+    assert attn.q_proj.in_features == attn.k_proj.in_features == c_mid
+    assert attn.q_proj.out_features == attn.k_proj.out_features == 6 * 32
+    assert attn.v_proj.out_features == attn.out_proj.in_features == 6 * 32
+    assert attn.out_proj.out_features == c_mid
+    for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.out_proj):
+        assert proj.bias is None, '官方投影全部 bias=False'
+    assert isinstance(attn.norm1, RMSNorm)
+    assert attn.rope_freqs.shape == (6, 16, 2)
+
+
+# --------------------------------------------------------------------------- #
+# 3. 参数量锚点 + state_dict 可回载（resume 依赖）
+# --------------------------------------------------------------------------- #
+def test_param_total_anchor_unchanged():
+    """参数总量 = 官方 b10c384h6nbttflrs 锚点 10,576,501。"""
+    net = build_katago_v7_net()
+    n = sum(p.numel() for p in net.parameters())
+    assert n == NBT_TF_CFG['params_total'], \
+        '%d != %d' % (n, NBT_TF_CFG['params_total'])
+
+
+def test_state_dict_roundtrip_strict():
+    """state_dict 克隆 → 全新网 strict=True 加载，逐位一致。"""
     src = build_katago_v7_net()
-    legacy = {k: (v.clone() if torch.is_tensor(v) else v)
-              for k, v in src.state_dict().items()}
-    assert not any('qkv' in k for k in legacy), '前提：state_dict 不该有 qkv'
-
+    clone = {k: (v.clone() if torch.is_tensor(v) else v)
+             for k, v in src.state_dict().items()}
     dst = build_katago_v7_net()
-    dst.load_state_dict(legacy, strict=True)   # 缺 qkv 就得在这里炸
-
+    dst.load_state_dict(clone, strict=True)
     out = dst.state_dict()
-    for k, v in legacy.items():
+    for k, v in clone.items():
         assert torch.equal(out[k], v), k
 
 
-def test_works_without_torch22_state_dict_post_hook():
-    """⚠ 必须能在**没有** `register_state_dict_post_hook` 的 torch 上建网。
-
-    事故：实现最初用 `register_state_dict_post_hook` 展开 q/k/v，本地 torch
-    2.12 有这个 API ⇒ 12 条测试全绿；但训练环境是 **torch 2.1.0**（Linux），
-    那个 API 不存在 ⇒ `MHSA.__init__` 直接 AttributeError，**整个模型建不起来**，
-    一行训练代码都跑不到。
-
-    这条把 2.2+ 的 API 从 `nn.Module` 上摘掉再重建网，把「只能在 2.2+ 上跑」
-    这类依赖钉死在测试里，而不是留给真机去发现。
-    """
-    import torch.nn as _nn
-    saved = getattr(_nn.Module, 'register_state_dict_post_hook', None)
-    if saved is not None:
-        delattr(_nn.Module, 'register_state_dict_post_hook')
-    try:
-        assert not hasattr(_nn.Module, 'register_state_dict_post_hook')
-        m = MHSA(DIM, HEADS)                      # 曾经的崩溃点
-        assert 'qkv.weight' not in m.state_dict()
-        net = build_katago_v7_net(board_size=19)  # 全网也要能建
-        sd = net.state_dict()
-        assert not [k for k in sd if 'qkv' in k]
-        assert sum(p.numel() for p in net.parameters()) == NBT_TF_CFG['params_total']
-    finally:
-        if saved is not None:
-            _nn.Module.register_state_dict_post_hook = saved
-
-
-def test_state_dict_expansion_works_when_nested_in_parent():
-    """父模块递归时带着 `destination=`/`prefix=` 下来，展开仍必须生效。
-
-    独立调用时 prefix 为空，嵌在父模块里前缀非空 —— 之前正是这里静默失效。
-    （官方结构重写后 trunk 不再含 MHSA，改用合成父模块覆盖嵌套路径。）
-    """
-    parent = nn.Module()
-    parent.attn = MHSA(DIM, HEADS)
-    sd = parent.state_dict()
-    assert not [k for k in sd if 'qkv' in k], '嵌套下 qkv 键没被展开'
-    for nm in ('q', 'k', 'v'):
-        assert 'attn.%s.weight' % nm in sd, (nm, sorted(sd))
-    fused = torch.cat([sd['attn.%s.weight' % n] for n in ('q', 'k', 'v')],
-                      dim=0)
-    assert fused.shape == (3 * DIM, DIM), fused.shape
-    assert torch.equal(fused, parent.attn.qkv.weight.detach())
-
-
 # --------------------------------------------------------------------------- #
-# 4. 训练侧：梯度真的流到 qkv
+# 4. 训练信号流进全部投影与 rope_freqs（模块级小输入）
 # --------------------------------------------------------------------------- #
-def test_gradients_reach_fused_qkv():
-    """梯度经 qkv 融合权重流动（模块级；全网已改用官方分离投影）。"""
+def test_gradients_reach_every_projection():
+    """q/k/v/out_proj + rope_freqs + norm1 必须都拿到非零梯度。"""
     torch.manual_seed(0)
-    m = MHSA(DIM, HEADS)
-    m.train()
-    g = torch.Generator().manual_seed(1)
-    t = torch.randn(3, 11, DIM, generator=g)
-    pos = torch.stack([
-        torch.randint(0, 19, (3, 11), generator=g).float(),
-        torch.randint(0, 19, (3, 11), generator=g).float(),
-    ], -1)
-    m(t, pos).pow(2).mean().backward()
+    attn = TransformerAttentionBlock(
+        'grad_probe', NBT_TF_CFG['nbt_mid'], {'learnable_rope': True}, 'silu',
+        pos_len=3, num_heads=6, kv_heads=6, q_head_dim=32, value_head_dim=32)
+    x = torch.randn(2, NBT_TF_CFG['nbt_mid'], 3, 3)
+    mask = torch.ones(2, 1, 3, 3)
+    attn(x, mask=mask).pow(2).mean().backward()
 
-    assert m.qkv.weight.grad is not None, 'qkv 没拿到梯度'
-    assert m.qkv.weight.grad.abs().sum().item() > 0, 'qkv 梯度全零'
-
-
-def test_init_is_seed_stable_across_split_and_fused():
-    """分段 initialize 必须与「整块初始化」同分布，且三段 std 只取决于 in_features。
-
-    这里断言的是**可复现性**：同 seed 下两次构造得到同样的初值。
-    """
-    torch.manual_seed(1234)
-    a = MHSA(DIM, HEADS).initialize()
-    torch.manual_seed(1234)
-    b = MHSA(DIM, HEADS).initialize()
-    assert torch.equal(a.qkv.weight, b.qkv.weight)
-    assert a.qkv.weight.std().item() > 0
+    for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.out_proj):
+        assert proj.weight.grad is not None, proj
+        assert proj.weight.grad.abs().sum().item() > 0, proj
+    assert attn.rope_freqs.grad is not None
+    assert attn.rope_freqs.grad.abs().sum().item() > 0
+    assert attn.norm1.weight.grad is not None
+    assert attn.norm1.weight.grad.abs().sum().item() > 0
