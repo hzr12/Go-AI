@@ -1,29 +1,30 @@
-"""V7 在 stdata 上的端到端冒烟训练（tracer bullet）。
+"""V7 端到端冒烟训练（tracer bullet）：mock 数据 → V7 标签 → NbtTfNet → 12 项 loss。
 
-它回答一个问题：**整条链真的能学吗** —— stdata 读取器 → V7 标签 → NbtTfNet
-→ 12 项 loss → 反传 → 优化器，一步都不缺地跑几十步，看逐项 loss 是否下降。
+它回答一个问题：**整条链真的能学吗** —— npz 读取 → V7Dataset 取批 →
+`to_v7_loss_labels` → NbtTfNet/KataGoConv → KataGoV7Loss → 反传 → 优化器，
+一步都不缺地跑几十步，看逐项 loss 是否下降。
 
-为什么先做这个，而不是直接写 dataset 类 + 预取 + DDP + shell
------------------------------------------------------------
-上面那些是**规模**问题；这个是**正确性**问题。规模问题可以慢慢加，正确性
-问题一旦埋进去，每个单测都绿、每个形状都对，然后训练几百步才发现 value 头
-的尺度反了 —— 那时候要回头的东西比现在多得多。
+P0-1 起默认数据源是 `data/mock_sft.npz`（`scripts/make_mock_data.py` 生成：
+19×19、~512 行随机合法对局，schema 与 build_dataset 产物逐列同形）。
+取批/标签路径是 `V7Dataset.sample_batch_v7` → `to_v7_loss_labels`，与
+`train_sft` 的生产路径逐位同形（`tests/test_v7_dataset.py` 有对拍钉住），
+只是没有预取 worker 与 DDP。
 
 所以这里的代码刻意**不追求快**：单进程、batch 8、几百行数据、几十步。
 它要的是「每一项 loss 都从随机噪声级别掉下来」。
 
- **只读真实数据，不写任何产物**（不落盘 checkpoint、不改仓库文件）。
+ **只读数据，不写任何产物**（不落盘 checkpoint、不改仓库文件）。
 
 用法::
 
-    python scripts/smoke_train_v7.py --files 40 --rows 256 --steps 40
+    python scripts/smoke_train_v7.py --arch nbt --steps 21
+    python scripts/smoke_train_v7.py --arch conv --steps 21
+    python scripts/smoke_train_v7.py --data path/to/other.npz --rows 256
 """
 
 import argparse
-import io
 import os
 import sys
-import tarfile
 import time
 
 import numpy as np
@@ -31,75 +32,56 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.data.katago_npz import read_katago_npz, to_v7_labels   # noqa: E402
-from src.networks.katago_v7_loss import KataGoV7Loss            # noqa: E402
+from src.data.v7_dataset import V7Dataset, to_v7_loss_labels   # noqa: E402
+from src.networks.katago_v7_loss import KataGoV7Loss           # noqa: E402
 
-ARCHIVE = os.path.join('katago', 'stdata', '2026-08-25npzs.tgz')
-NETWORK = 'kata1-tf3-b11c768'
-
-#: `to_v7_labels` 附带的**诊断**字段，不是 loss 的标签，也不进模型。
-_DIAGNOSTIC = ('komi', 'q_value', 'score_mean_hint', 'lead_hint')
+DEFAULT_DATA = os.path.join('data', 'mock_sft.npz')
 
 
-def load_rows(archive, network, max_files, max_rows):
-    """从 tgz 流式读前若干个 npz，合并标签（只留 19×19 的行）。"""
-    t = tarfile.open(archive, 'r|gz')
-    parts, raw_rows, nfiles = [], 0, 0
-    try:
-        for m in t:
-            if not m.name.endswith('.npz'):
-                continue
-            d = np.load(io.BytesIO(t.extractfile(m).read()))
-            raw_rows += d['binaryInputNCHWPacked'].shape[0]
-            lb = to_v7_labels(read_katago_npz(d, network=network), policy_topk=16)
-            if lb['_kept']:
-                parts.append(lb)
-            nfiles += 1
-            if nfiles >= max_files or sum(p['_kept'] for p in parts) >= max_rows:
-                break
-    finally:
-        t.close()
-    print(f'读了 {nfiles} 个 npz（原始 {raw_rows} 行），'
-          f'19×19 保留 {sum(p["_kept"] for p in parts)} 行', flush=True)
-    out = {'_kept': sum(p['_kept'] for p in parts)}
-    for k in parts[0]:
-        if k.startswith('_') or k in _DIAGNOSTIC:
-            continue
-        vs = [p[k] for p in parts]
-        if isinstance(vs[0], tuple):
-            out[k] = tuple(np.concatenate([v[j] for v in vs])
-                           for j in range(len(vs[0])))
-        elif isinstance(vs[0], dict):
-            out[k] = {kk: np.concatenate([v[kk] for v in vs]) for kk in vs[0]}
-        else:
-            out[k] = np.concatenate(vs)
-    return out
+def load_rows(path, max_rows=None):
+    """单 npz → `V7Dataset`（`train_sft.load_dataset` 的 V7 版，少一层包装）。
+
+    `V7Dataset` 构造时会重建 my_hist/op_hist 并抽查（默认 4096 行），
+    构造通过本身就等于跑了一遍历史列口径的回归检查。
+    """
+    d = np.load(path, allow_pickle=False)
+    data = {k: d[k] for k in d.files}
+    d.close()
+    if max_rows:
+        data = {k: v[:int(max_rows)] for k, v in data.items()}
+    ds = V7Dataset(data)
+    n = ds.boards.shape[0]
+    n_games = int(ds.game_ids.max()) + 1
+    print(f'读了 {path}：{n} 行（{ds.boards.shape[1]}×{ds.boards.shape[2]}），'
+          f'{n_games} 局', flush=True)
+    return ds
 
 
-def split_inputs(lb, idxs, device):
-    """把 `spatial` / `global` 取成模型输入，其余留给 loss。"""
-    sp = torch.as_tensor(lb['spatial'][idxs], dtype=torch.float32, device=device)
-    gl = torch.as_tensor(lb['global'][idxs], dtype=torch.float32, device=device)
+def to_device_labels(lbl, device):
+    """`sample_batch_v7` + `to_v7_loss_labels` 的标签 dict → 张量。
+
+    与旧 stdata 路径的 `split_inputs` 同构：tuple/dict 递归、numpy→torch、
+    统一搬设备。batch 已是按行取好的，不再做 ``v[idxs]`` 索引。
+    """
     sub = {}
-    for k, v in lb.items():
-        if k.startswith('_') or k in _DIAGNOSTIC or k in ('spatial', 'global'):
-            continue
+    for k, v in lbl.items():
         if isinstance(v, tuple):
-            sub[k] = tuple(torch.as_tensor(x[idxs], device=device) for x in v)
+            sub[k] = tuple(torch.as_tensor(x, device=device) for x in v)
         elif isinstance(v, dict):
-            sub[k] = {kk: torch.as_tensor(vv[idxs], device=device)
+            sub[k] = {kk: torch.as_tensor(vv, device=device)
                       for kk, vv in v.items()}
         else:
-            sub[k] = torch.as_tensor(v[idxs], device=device)
-    return sp, gl, sub
+            sub[k] = torch.as_tensor(v, device=device)
+    return sub
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--archive', default=ARCHIVE)
-    ap.add_argument('--network', default=NETWORK)
-    ap.add_argument('--files', type=int, default=40)
-    ap.add_argument('--rows', type=int, default=256)
+    ap.add_argument('--data', default=DEFAULT_DATA,
+                    help='npz 数据源（默认 data/mock_sft.npz，'
+                         '可用 scripts/make_mock_data.py 重新生成）')
+    ap.add_argument('--rows', type=int, default=None,
+                    help='只用前 N 行（默认全部）')
     ap.add_argument('--batch', type=int, default=8)
     ap.add_argument('--steps', type=int, default=40)
     ap.add_argument('--lr', type=float, default=3e-4)
@@ -112,8 +94,8 @@ def main():
     device = torch.device(args.device)
     torch.manual_seed(0)
 
-    lb = load_rows(args.archive, args.network, args.files, args.rows)
-    n = min(lb['_kept'], args.rows)
+    ds = load_rows(args.data, args.rows)
+    n = ds.boards.shape[0]
     print(f'用 {n} 行训练，batch={args.batch}，steps={args.steps}，'
           f'arch={args.arch}', flush=True)
 
@@ -134,15 +116,21 @@ def main():
     for step in range(args.steps):
         idx = np.sort(np.random.default_rng(step).choice(
             n, size=min(args.batch, n), replace=False))
-        sp, gl, sub = split_inputs(lb, idx, device)
+        # 取批 + 对称增强（tforms 同时喂空间量与标签，不会「输入翻了标签没翻」）
+        sp, gl, mv, lbl = ds.sample_batch_v7(
+            idx, rng=np.random.default_rng(10_000 + step), augment=True)
+        sub = to_device_labels(to_v7_loss_labels(lbl, mv), device)
+        sp = torch.as_tensor(np.asarray(sp), dtype=torch.float32, device=device)
+        gl = torch.as_tensor(np.asarray(gl), dtype=torch.float32, device=device)
         out = model(sp, gl)
         res = lossf(out, sub)
         opt.zero_grad(set_to_none=True)
         res['loss'].backward()
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step()
-        snap = {k: float(v) for k, v in res['weighted'].items()}
-        snap['_loss'] = float(res['loss'])
+        snap = {k: float(v.detach()) if torch.is_tensor(v) else float(v)
+                for k, v in res['weighted'].items()}
+        snap['_loss'] = float(res['loss'].detach())
         snap['_gnorm'] = float(gn)
         if step == 0:
             first = snap
@@ -168,7 +156,7 @@ def main():
         for k, a, b, c in worse:
             print('   %-16s %.5f -> %.5f (%+.1f%%)' % (k, a, b, c))
     else:
-        print('\n 全部 12 项都下降')
+        print('\n 全部加权项都下降')
 
 
 if __name__ == '__main__':
