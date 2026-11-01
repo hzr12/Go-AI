@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """`backbone.RMSNorm` 的 fp16 平方和溢出防护。
 
-背景：V7 的 `Nbt2TransformerBlock` 有 10 块 × 2 内块 × 2 个 norm = **40 处**走
-`backbone.RMSNorm`，而 910A 无 bf16、AMP 走 fp16。原实现直接 `x.pow(2)`，
-`|x|` 超过约 256 时撞上 fp16 的 65504 上限。
+背景：V7 的 `NestedBottleneckTransformerBlock`（官方 b10c384h6nbttflrs 实现，
+commit bec337a 重写后的官方类；旧名 `Nbt2TransformerBlock` 已废）有
+10 块 × 2 内块 × 2 个 norm = **40 处**走 `backbone.RMSNorm`，而 910A 无
+bf16、AMP 走 fp16。原实现直接 `x.pow(2)`，`|x|` 超过约 256 时撞上 fp16
+的 65504 上限。
 
-空间维的孪生 `katago_v7.RMSNormMask` 早已因同样理由硬化成 fp32（其 docstring
-写明「fp16 的 x² 在通道宽 256 时容易溢出到 inf」），token 维这个之前漏了。
+空间维的归一化在官方结构里是 `katago_v7.NormMask` / `NormActConv`（fixup
+语义，`x·(γ+1)+β`，不做空间 RMS，因此没有这个溢出面）；token 维 RMSNorm
+（attn norm1 + ffn norm）是本文件防护的现役对象。
 
 **这个缺陷不是NaN 的源头**（实测，见 `test_this_is_not_a_nan_amplifier`）：
 它的表现是**静默塌缩**—— 输出全 0、梯度全 0，loss 曲线照样降，像是在训练。
@@ -121,21 +124,29 @@ def test_non_fp16_dtypes_are_bitwise_unchanged():
 
 
 def test_v7_actually_routes_40_norms_through_this_module():
-    """确认防护在现役路径上：数一遍 V7 里 `backbone.RMSNorm` 的实例数。
+    """确认防护在现役路径上：数一遍官方 V7 结构里 `backbone.RMSNorm` 的实例数。
 
-    10 个 trunk 块 × 2 个 inner 块 × 2 个 norm（attn + ffn）= 40。
-    （块的 `normact` / `normact_mid` 是 `NormAct`，不是 `RMSNorm`，不计。）
-    将来若 `Nbt2TransformerBlock` 换了归一化实现，这条会失败并提醒重新评估
-    fp16 溢出风险 —— 避免防护悄悄失去作用对象。
+    官方 b10c384h6nbttflrs：每块 blockstack 里 2i=TransformerAttentionBlock
+    （norm1=RMSNorm）、2i+1=TransformerFFNBlock（norm=RMSNorm），每块
+    2×inner_len=4 个；10 块共 40。
+    （块的 `normactconvp` / `normactconvq` 是 NormActConv/NormMask，不是
+    RMSNorm，不计。）
+    将来若 `NestedBottleneckTransformerBlock` 换了归一化实现，这条会失败并
+    提醒重新评估 fp16 溢出风险 —— 避免防护悄悄失去作用对象。
     """
-    from src.networks.katago_v7 import NBT_TF_CFG, Nbt2TransformerBlock
+    from src.networks.katago_v7 import NBT_TF_CFG, NestedBottleneckTransformerBlock
 
     blocks = NBT_TF_CFG['num_blocks']
     inner = NBT_TF_CFG['num_inner_blocks']
-    blk = Nbt2TransformerBlock(NBT_TF_CFG['trunk_channels'],
-                               NBT_TF_CFG['nbt_mid'],
-                               NBT_TF_CFG['num_heads'],
-                               NBT_TF_CFG['ffn_hidden'], inner_len=inner)
+    config = dict(NBT_TF_CFG,
+                  transformer_heads=NBT_TF_CFG['num_heads'],
+                  transformer_kv_heads=NBT_TF_CFG['num_heads'],
+                  transformer_ffn_channels=NBT_TF_CFG['ffn_hidden'],
+                  learnable_rope=True)
+    blk = NestedBottleneckTransformerBlock(
+        name='block1', internal_length=inner,
+        c_main=NBT_TF_CFG['trunk_channels'], c_mid=NBT_TF_CFG['nbt_mid'],
+        config=config, activation='silu', pos_len=NBT_TF_CFG['board_size'])
     n_rms = sum(isinstance(m, RMSNorm) for m in blk.modules())
     assert n_rms == inner * 2, n_rms
     assert blocks * n_rms == 40, blocks * n_rms
