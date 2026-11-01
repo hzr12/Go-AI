@@ -154,10 +154,12 @@ def test_webui_goai_loads_checkpoint_like_main(tmp_path):
     ai = GoAI(**kwargs)
     assert ai.in_channels == 22
     assert ai.board_size == N
-    # 权重真的进了模型（抓「加载被跳过/状态字典没解包」这类静默随机权重）
+    # 权重真的进了模型（抓「加载被跳过/状态字典没解包」这类静默随机权重）。
+    # V7（官方结构）的 stem 键是 conv_spatial.weight——NbtTfNet 的 state_dict
+    # 里没有旧代键 stem.weight（tests/test_katago_v7_budget.py 钉死了这一点）。
     sd = torch.load(ck, map_location="cpu")["model"]
-    assert torch.equal(ai.model.state_dict()["stem.weight"],
-                       sd["stem.weight"]), "checkpoint 权重未加载进模型"
+    assert torch.equal(ai.model.state_dict()["conv_spatial.weight"],
+                       sd["conv_spatial.weight"]), "checkpoint 权重未加载进模型"
     board = GoBoard(N)
     board.play(20)
     pol, val = ai.predict(board, [20, -1, -1], [-1, -1, -1], -1)
