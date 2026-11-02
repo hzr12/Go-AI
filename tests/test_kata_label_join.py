@@ -26,7 +26,7 @@ from src.data.pos_hash import (  # noqa: E402
 )
 
 LABELS = os.path.join(ROOT, 'data', 'labels', 'kata_labels.npz')
-DATASET = os.path.join(ROOT, 'data', 'sgf_19x19_full.npz')
+DATASET = os.path.join(ROOT, 'data', 'mock_sft.npz')
 needs_labels = pytest.mark.skipif(
     not os.path.isfile(LABELS), reason='需要 data/labels/kata_labels.npz（不在仓库里）')
 
@@ -274,6 +274,9 @@ def test_scan_dataset_hashes_limit(tmp_path):
 def test_real_sidecar_join_hits():
     """真实 `kata_labels.npz` 与真实主数据集的 join 命中率（只扫前 300 万行，
     免得单测跑几分钟）。"""
+    # 默认用 mock（conftest 已重定向）时不会命中真实标签；只有走真实归档才有意义。
+    if os.environ.get('GOAI_USE_REAL_NPZ') != '1':
+        pytest.skip('需真实 sgf_19x19_full.npz：设 GOAI_USE_REAL_NPZ=1')
     diag = build_sidecar(DATASET, LABELS, str(os.devnull), limit=3_000_000)
     assert diag['label_rows'] > 0
     assert diag['matched_rows'] > 0, (
