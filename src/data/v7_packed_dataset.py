@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V7 **预算特征**分片的训练视图：读 ``stdata_to_npz.py`` 产出的 npz。
+"""V7 **预算特征**分片的训练视图：读 ``src.data_pipeline.stdata_convert`` 产出的 npz。
 
  **不要与 ``src/data/v7_dataset.py`` 混淆**
 ------------------------------------------------
@@ -9,7 +9,7 @@
 ``data/sgf_19x19_full.npz``。
 
 本模块吃的是**另一种**布局：``data/stdata_v7_s*.npz``，22 通道已经由
-``stdata_to_npz.py`` **预算好并位打包**（``spatial_packed``，``(N,22,46) uint8``），
+``stdata_convert``（``src/data_pipeline/stdata_convert.py``）**预算好并位打包**（``spatial_packed``，``(N,22,46) uint8``），
 外加全部 V7 标签。两者不是同一个东西，也不是替代关系。
 
 为什么 V7 训练必须走本模块（而不是 3420 万行那条路）
@@ -39,7 +39,7 @@
 现有 ``data/stdata_v7_s*.npz`` 生成于本项目把 col22 接进转换器**之前**
 （``meta_json.created = 2026-10-03T11:10:01``），因此**没有** ``var_time_left`` 键。
 本类对此**显式跳过**（不喂 0），与 ``KataGoV7Loss`` 里的守卫一致。
-要用这一项训模型，必须重跑 ``stdata_to_npz.py`` 重新生成全部分片。
+要用这一项训模型，必须重跑 ``py -m src.data_pipeline.stdata_convert`` 重新生成全部分片。
 """
 from __future__ import annotations
 

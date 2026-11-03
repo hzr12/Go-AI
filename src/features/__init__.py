@@ -70,6 +70,9 @@ from src.features.v7 import (  # noqa: F401
 # 包级 `import *` 语义：v7 的 __all__ 并上 ladders 的公开名（ BOARD_SIZE /
 # ladder_channels 两处同源同名，set 去重；np/annotations 是 import 副产物，
 # 不作为包 API）。
+import src.features.v7 as v7  # noqa: F401
+import src.features.v7_ladders as v7_ladders  # noqa: F401
+
 __all__ = sorted(set(v7.__all__) | {
     n for n in vars(v7_ladders)
     if not n.startswith('_') and n not in ('annotations', 'np')})

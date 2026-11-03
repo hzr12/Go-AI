@@ -1,107 +1,39 @@
-# -*- coding: utf-8 -*-
-"""stdata 归档 → **单个** `.npz`（22 空间通道 + 19 全局通道，直接喂 V7 训练）。
+"""stdata 归档 → 单个 `.npz`（V7 22 通道训练数据）—— 数据链路主实现。
 
-它替代的是什么
---------------
-官方 distributed-training 数据是一堆**归档里的 npz**（`katago/stdata/*.tgz` /
-`*.tar`），十万量级的成员、每成员几十行。要拿它训 V7，得先把 19×19 的行挑出来、
-把标签整理成 `KataGoV7Loss` 认的形状。这一步以前只存在于
-`smoke_train_v7.py::load_rows` 那种「读进内存立刻用掉」的临时函数里。
+本模块是 `scripts/stdata_to_npz.py`（已退役删除）的**行为兼容重写**
+（2026-11，issue #1 P4-4）：同样的 npz / manifest 输出格式、同样的 CLI flag，
+但从「脚本」变成 `src.data_pipeline` 包里的正式模块，并配全新的公开 API
+测试（`tests/test_stdata_convert.py`，不再钉死内部实现）。
 
- **为什么必须是单个 `.npz`，而不是 memmap `.npy`**
-----------------------------------------------------
-云端训练机 256 GB RAM 的用法是「**父进程整份载入 → fork → COW 共享给
-worker**」。所以：
-  · 要的是一个**能整份读进内存**的文件（`.npz` 满足）；
-  · **不能**产出需要 `mmap_mode='r'` 分页的中间物（`feature_v7_gather._reject_npz`
-    明确拦着拿 npz 当 memmap 用，而 `.npy` 会诱使下游走那条路）；
-  · **磁盘紧张 ⇒ 不许留中间物**：一次写成，缓冲只驻留内存，崩了删掉重来，
-    不生成第二份全量副本。
+分层（自上而下）：
+  1. 常量与错误        ConversionError / TARGET_MODEL / SCHEMA_VERSION /
+                       POLICY_TOPK / RAM_OVERHEAD_FACTOR / DEFAULT_*
+  2. 全局目标列映射    GLOBAL_TARGET_COLUMNS（唯一列号出处，全引
+                       `src/data/katago_npz.py` 的 COL_* 常量）+
+                       extract_global_targets
+  3. 逐成员布局分派    resolve_network_key / batch_token /
+                       resolve_member_network（列数 → 批次名 → 默认值，
+                       定不下来就报错，不猜）
+  4. 合理性校验        DOMAIN_HARD_BOUNDS / WEIGHT_COLUMNS /
+                       check_plausibility / suspect_columns
+                       （越界 =「这一批这几列读出来不是那个量」⇒ 按原样
+                       写入 + 打标记，不猜、不改、不填 0）
+  5. 输出 schema       output_spec（npz 成员顺序与 dtype 的唯一定义）+
+                       policy_resid / labels_to_chunk / trim_chunk
+  6. 分片              shard_mask（全局行号取模；offset 按**过滤前**行数
+                       推进）/ subset_labels / shard_paths
+  7. 流式写手          NpzChunkedWriter（zip 顺序写 + 逐键校验 +
+                       失败 discard 半截文件）
+  8. 两遍编排          count_kept_rows（第 0 遍）+ convert（第 1 遍）+
+                       convert_all_shards（断点续做：<out>.shards.json +
+                       <块>.done）+ resolve_shard_args（分片参数唯一校验点）
+  9. 读回              npz_to_v7_labels / load_v7_npz（训练端入口）
+ 10. 报告与 CLI        render_report / parse_source / build_argparser /
+                       resolve_archives / main
 
- **`globalTargetsNC` 的列数随网络版本变 —— 而且是「逐成员」变的**
---------------------------------------------------------------
-实测三个归档里**混着多种布局**（`2026-08-25npzs.tgz` 全量 57,386 个成员）：
-
-    ===================================  =======  ========  ==========
-    批次（= tar 里的目录名）                80 列    64 列      行数
-    ===================================  =======  ========  ==========
-    ``kata1-tf3-b11c768-s11001M``          27,393        0  1,608,110
-    ``kata1-zhizi-b40c768nbt-s11472M``     21,315    8,678  1,756,156
-    ===================================  =======  ========  ==========
-
-`2026-07-30npzs.tgz` 同样（15,825 / 672 个成员），`zzb28c512` 全是 64 列。
-⇒ **同一个网络名在同一个归档里同时产出 64 列与 80 列的数据**，而
-`GLOBAL_TARGET_LAYOUT['kata1-zhizi-b40c768nbt']['cols'] = 64` 与数据脱节
-⇒ 按「归档 → 网络」分派会在换成员时抛「登记为 64 列，实测 80 列」，
-**整批转换直接失败**（本脚本开发时真的撞到了）。
-⇒ 所以 :func:`resolve_member_network` **逐成员**分派：列数唯一就直接定；
-列数有歧义（64 有两个网络）就用**归档路径里的批次名**消歧；都定不下来就报错。
-
- **本文件里一个列号字面量都没有**（:data:`GLOBAL_TARGET_COLUMNS` 是唯一的
-列号出处，每个都引用 `katago_npz` 的 ``COL_*`` 常量）—— 硬编码会在换批次时
-**静默错位**：不报错，只是权重列读成了别的语义。
-
- **输入保持 bit-packed `(N,22,46) uint8`**
------------------------------------------
-`to_v7_labels` 会把空间通道解包成 `(N,22,19,19)` float32（方便对拍与喂 loss），
-但那**不是存储格式**：解包后每行 31.8 KB，3.2M 行 = 101 GB；packed 只要 3.24 GB。
-转换期解包一次是对的，存回去必须还是 packed。
-
- **policy 目标存 top-16 稀疏**（rank + 权重两列）
--------------------------------------------------
-稠密 `(N,362)` 在 3.2M 行下是 2.3 GB，top-16 只要 410 MB。
-计算仍在 362 维稠密分布上做（`katago_v7_loss.policy_dense_from_sparse`），
-存储才截断。
-
- **ch18 / ch19 按原样写入，不在转换期「修」；`komi` 列已实测不是「本局贴目」**
-------------------------------------------------------------------------
-ch18/ch19：官方算 area 前先提死子，本仓 `GoBoard.score()` 不做（spec §5.1 刻意
-保留）⇒ 与本仓口径**已知不一致**，且**绝对量是批次特定的**（换归档不复现）。
-转换器若在这里"修正"，等于凭空发明第三种偏差。本脚本按原样写入，并把该批次
-标进 `meta_json`（逐通道资格表直接从 `src/data_pipeline/crosscheck.py` 的
-`SPATIAL_SPEC` / `GLOBAL_SPEC` 引用，**不重抄一份** —— 两份资格表迟早分叉）。
-
-`komi`：`katago_npz.COL_KOMI = 47` 读到的其实是 **selfKomi**（相对当前行棋方、
-带官方 draw-jitter）—— 实测三个归档上 `globalTargetsNC[:,47]` 与
-`globalInputNC[:,5] × 20` **逐行完全相等**（匹配率 1.0000），而后者正是
-`src.data_pipeline.crosscheck._global_ch18` 认定的 selfKomi。`katago_npz` 的 docstring 写
-「47 komi（±7.5）」—— 在「全是 komi 7.5」的批次上碰巧成立。
-本脚本**不修**（不猜贴目在哪一列），只把它圈进 :func:`check_plausibility`
-的物理可能域并**逐批打标记**。
-
-此外 `globalTargetsNC[:, 0:3]` 实测是**软的三分类分布**（行和恒为 1，大量行
-`max < 0.999`），不是 `to_v7_labels` 注释里说的「硬 one-hot + 全零标记和棋」；
-`to_v7_labels` 的 `argmax` 把置信度丢了，「全 0 ⇒ 无结果」分支从不触发。
-这两条都属 `src` 的问题，**只报告、不动手**。
-
-`game_ids` 为什么是**每行一个不同的值**
---------------------------------------
-stdata 是**逐行独立样本**：没有着法序列，行与行之间没有任何已知的先后关系；
-19×19 过滤还会把归档**打碎**（丢掉 25~37% 的行），输出数组里相邻两行更是毫无
-关系。而邻行 gather（`feature_v7_gather.gather_neighbors`）的跨局守卫
-`game_ids[j] == game_ids[i]` 一旦放行，就会拿到**看起来完全合法的别人的盘面**
-（它就是某个真实盘面），只是不属于这一手 ⇒ 静默错标签。
-⇒ 所以 `game_ids` **逐行唯一**：这不是冗余列，它是跨局守卫的**载体**，让下游
-任何 `gather_neighbors(..., game_ids=z['game_ids'])` 都必然判不可用。
-真要重建 ch15/ch16/futurepos 的邻行关系，只能回到有 SGF 的那 34.2M 行语料。
-
-用法
-----
-::
-
-    # 第 0 遍：只数行数（便宜；不解其余 6 个成员）
-    python scripts/stdata_to_npz.py --archive katago/stdata/2026-08-25npzs.tgz \\
-        --network kata1-tf3-b11c768 --count-only
-
-    # 小样本先验结构
-    python scripts/stdata_to_npz.py --archive katago/stdata/2026-08-25npzs.tgz \\
-        --network kata1-tf3-b11c768 --limit 2000 --out tmp/stdata_2000.npz
-
-    # 三个归档合一个文件（每个归档各自的 --network —— 列数不同的归档就是这么对上的）
-    python scripts/stdata_to_npz.py --out tmp/stdata_v7.npz \\
-        --source katago/stdata/2026-08-25npzs.tgz:kata1-tf3-b11c768 \\
-        --source katago/stdata/2026-07-30npzs.tgz:kata1-zhizi-b40c768nbt \\
-        --source katago/stdata/zzb28c512nfd4-s8264801024-d4596884264.tar:zzb28c512nfd4
+CLI：`py -m src.data_pipeline.stdata_convert --help`（flag 名/默认值与旧
+脚本一致）。兼容红线：npz 键/dtype/顺序、meta_json、`<out>.shards.json`
+清单结构、`<块>.done` 标记全部与旧链路逐位兼容——旧清单可以继续续做。
 """
 
 import argparse
@@ -115,9 +47,6 @@ import zipfile
 
 import numpy as np
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
 
 from src.data_pipeline.crosscheck import (  # noqa: E402
     ALIGNED,
@@ -1280,7 +1209,7 @@ def build_meta(*, out_path, per_archive, counts, n_rows, members,
                num_shards=1, shard_id=0, total_rows_all_shards=None):
     """`meta_json` 的内容。**通道资格表直接引用 `src.data_pipeline.crosscheck`。**"""
     return {
-        'tool': 'scripts/stdata_to_npz.py',
+        'tool': 'src/data_pipeline/stdata_convert.py',
         'schema_version': SCHEMA_VERSION,
         'target_model': TARGET_MODEL,
         'created': time.strftime('%Y-%m-%dT%H:%M:%S'),
@@ -1308,7 +1237,7 @@ def build_meta(*, out_path, per_archive, counts, n_rows, members,
         'spatial_storage': 'bit-packed (N,22,46) uint8；'
                            '解包用 `katago_npz.unpack_binary_input`',
         'policy_storage': 'top-%d 稀疏（rank + 权重）；稠密化用 '
-                          '`katago_v7_loss.policy_dense_from_sparse`' % policy_topk,
+                          '`src/training/loss.py` 的 `policy_dense_from_sparse`' % policy_topk,
         'compression': ('zipfile ZIP_DEFLATED level %d' % level) if compress
         else 'ZIP_STORED（不压缩）',
         'keep_qvalue': bool(keep_qvalue),
@@ -1535,7 +1464,7 @@ def convert_all_shards(archives, out_path, *, num_shards, log=print, **kw):
         os.makedirs(parent, exist_ok=True)
     manifest_path = out_path + '.shards.json'
     manifest = {
-        'tool': 'scripts/stdata_to_npz.py',
+        'tool': 'src/data_pipeline/stdata_convert.py',
         'created': time.strftime('%Y-%m-%dT%H:%M:%S'),
         'out_base': out_path,
         'num_shards': num_shards,
