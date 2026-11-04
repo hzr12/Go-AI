@@ -15,18 +15,11 @@ MCTS 搜索（AlphaGoZero 风格 PUCT），基于 SFT 主线的 GoAI 网络。
     低价提升搜索深度与棋力（见 search/light_rollout.py）
 """
 
-import math
-import time
-import threading
-from dataclasses import dataclass, field
-from typing import List, Optional
 
 import numpy as np
 
 from src.game.go_rules import GoBoard
 from src.search.light_rollout import FastPolicy, light_rollout
-from src.search import lookahead as lookahead_mod
-
 
 
 # ------------------------------------------------------------------ #
@@ -46,7 +39,6 @@ from src.search import lookahead as lookahead_mod
 from ._mcts_tree import MCTSNode, MCTSTreeMixin
 from ._mcts_eval import MCTSEvalMixin
 from ._mcts_sched import MCTSSchedMixin
-
 
 
 class MCTS(MCTSTreeMixin, MCTSEvalMixin, MCTSSchedMixin):

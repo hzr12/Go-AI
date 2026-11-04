@@ -96,32 +96,6 @@ class ResBlock(nn.Module):
         return out
 
 
-def _segment_runner(blocks, taps_want):
-    """造出「按顺序跑 `blocks`、顺带记下若干抽头」的函数。"""
-    tapset = set(taps_want)
-
-    def run(*args):
-        cur = tuple(args)
-        captured = {}
-        for i, blk in enumerate(blocks):
-            out = blk(*cur)
-            # 段内的块不必是同一个签名：单输入块（如 `ResBlock` /
-            # `TransformerBlock`）收 `(x,)`，多输入块收
-            # `(x, taps)` 并只返回新的 x。规则：
-            # 返回张量 -> 只替换**第一个**实参、保留其余（`taps` 沿途不变）；
-            # 返回 tuple -> 实参个数跟着返回值走。不假设整段同签名。
-            # 抽头取该块的**输出**（不是下一个块的输入）—— 两者在 i>0 时是同一个
-            # 张量对象，只有 i=0 才差一个块，而那正是 P4.1 §7.3 编号歧义最容易
-            # 踩错的位置（s1 = ResBlock #1 的输出 ⇒ `tap_positions=(0,)`，不是 stem
-            # 的输出）。
-            if i in tapset:
-                captured[i] = out[0] if isinstance(out, tuple) else out
-            cur = tuple(out) if isinstance(out, tuple) else (out,) + cur[1:]
-        if tapset:
-            return cur[0], tuple(captured[i] for i in taps_want)
-        return cur[0]
-
-    return run
 def _sdpa(q, k, v, dropout_p=0.0, scale=None):
     """注意力计算，唯一后端 = ``F.scaled_dot_product_attention``。
 

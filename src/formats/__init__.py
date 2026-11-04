@@ -144,15 +144,12 @@ from src.formats.binio import (  # noqa: E402
     fmt_double,
 )
 from src.formats.header import (  # noqa: E402
-    ACTIVATION_IDENTITY,
     ACTIVATION_MISH,
-    ACTIVATION_MISH_SCALE8,
     ACTIVATION_NAMES,
     ACTIVATION_RELU,
     ACTIVATION_SILU,
     BLOCK_KIND_TAGS,
     LATEST_MODEL_VERSION,
-    NUM_INPUT_META_CHANNELS,
     OLDEST_MODEL_VERSION,
     TRUNK_NORM_KIND_RMSNORM,
     TRUNK_NORM_KIND_STANDARD,
@@ -173,8 +170,6 @@ from src.formats.blocks import (  # noqa: E402
     GlobalPoolingResidualBlockDesc,
     NestedBottleneckDesc,
     ResidualBlockDesc,
-    read_block,
-    read_block_stack,
 )
 from src.formats.model import (  # noqa: E402
     ModelDesc,

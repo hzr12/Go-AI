@@ -78,10 +78,6 @@ class ResultInfo:
 # 所以 `g_rules == 0` 就是「纯 TT 规则」（区域计分 / 无税 / 简单劫 / 禁自杀 /
 # 无打劫还子），而语料里 55.0% 的局正好落在这个值上。
 RULES_BIT_SCORING = 1 << 0    # 0 = 区域计分(AREA)，1 = 数目计分(TERRITORY)
-RULES_BIT_TAX = 1 << 1        # 0 = 无税，1 = 有税
-RULES_BIT_KO = 1 << 2         # 0 = 简单劫，1 = 其他（超劫/位置劫）
-RULES_BIT_SUICIDE = 1 << 3    # 0 = 禁自杀，1 = 允许自杀
-RULES_BIT_BUTTON = 1 << 4     # 0 = 无打劫还子，1 = 有
 #: bit 5..7 空着，留给将来出现的规则维度（例如 tax 的三态、ko 的三态）。
 RULES_BITS_USED = 0x1F
 

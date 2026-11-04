@@ -82,7 +82,6 @@ TRUNK_NORM_KIND_RMSNORM = 1
 #: 官方 `trunk_tip_rmsnorm` 的 eps 与 spatial 标志。
 #: `spatial=True` 表示归约跨 (C,H,W) 取**单个标量**（`openclbackend.cpp`
 #: 的 `finalSumFloats = maxBatchSize` 是每个样本一个标量的直接证据）。
-TRUNK_TIP_RMSNORM_EPS = 1e-6
 TRUNK_TIP_RMSNORM_SPATIAL = True
 
 #: BatchNorm 的 eps：官方 value/policy 头的 `v1BN`/`p1BN` 实测就是 1e-20

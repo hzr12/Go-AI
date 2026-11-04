@@ -202,41 +202,6 @@ class DiverseRolloutPolicy:
         return self.strategies[strategy_idx].sample_move(board, rng)
 
 
-def light_rollout_diverse(board: GoBoard, diverse_policy: "DiverseRolloutPolicy",
-                          max_steps: int = None,
-                          rng: np.random.Generator = None) -> float:
-    """使用多样化策略的 rollout，返回发起方视角胜率。"""
-    if rng is None:
-        rng = np.random.default_rng()
-    n = board.board_size
-    if max_steps is None:
-        max_steps = n * n * 2
-    cur = GoBoard(n)
-    cur.board = board.board.copy()
-    cur.current_player = board.current_player
-    cur.ko_point = board.ko_point
-    cur.passes = board.passes
-    cur.move_history = list(board.move_history)
-    initiator = cur.current_player
-    passes = 0
-    steps = 0
-    while steps < max_steps and passes < 2:
-        mv = diverse_policy.sample_move(cur, steps, rng)
-        if mv == n * n:
-            cur.play(-1)
-            passes += 1
-        else:
-            ok = cur.play(mv)
-            if not ok:
-                cur.play(-1)
-                passes += 1
-            else:
-                passes = 0
-        steps += 1
-    score = cur.score()
-    return _tt_value(score, initiator)
-
-
 def _tt_value(score: float, initiator: int) -> float:
     """Tromp-Taylor 数子结果（黑-白目数）转为发起方视角胜率。"""
     if score > 0:

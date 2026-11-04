@@ -58,7 +58,6 @@ import numpy as np
 BOARD_STRIDE = 19
 BOARD_CELLS = BOARD_STRIDE * BOARD_STRIDE      # 361
 ACTION_SIZE = BOARD_CELLS + 1                  # 362
-PASS_INDEX = BOARD_CELLS                       # 361
 SPATIAL_CHANNELS = 22
 GLOBAL_CHANNELS = 19
 #: 每通道的 packed 字节数：ceil(361/8) = 46，尾部 7 bit 不用。
@@ -143,7 +142,6 @@ COL_VAR_TIME_LEFT = 22
 #:   目前这两路权重必须保持 0，导出到引擎后恒为 ``sqrt(softplus(bias)·mult)``
 #:   的常量 —— 对 MCTS 无害（引擎只在 ``useUncertainty`` 时才读，且只影响
 #:   pruning 启发式），但**不能声称已训练**。
-UNRESOLVED_COLUMNS = (COL_SCORE_MEAN,)
 
 
 def _unpack_bits(packed):

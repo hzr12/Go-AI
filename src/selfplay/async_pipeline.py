@@ -375,52 +375,6 @@ class AsyncSelfPlayPipeline:
         }
 
 
-def async_training_loop(args, model_path, onnx_model, train_fn):
-    """异步训练主循环。
-    
-    Args:
-        args: 参数配置
-        model_path: 模型路径
-        onnx_model: ONNX 模型路径（如果启用）
-        train_fn: 训练函数 (ai, buffer, args, device) -> loss
-    """
-    # 初始化流水线
-    pipeline = AsyncSelfPlayPipeline(args, model_path, onnx_model)
-    pipeline.start()
-    
-    try:
-        # 训练循环
-        for it in range(1, args.iters + 1):
-            t0 = time.perf_counter()
-            
-            print(f"\n[iter {it}/{args.iters}] 开始异步训练...", flush=True)
-            
-            # 收集数据（阻塞直到有数据）
-            while len(pipeline.buffer) < args.batch_size * 10:
-                collected = pipeline.collect_buffer()
-                if collected > 0:
-                    print(f"  收集到 {collected} 局数据，buffer={len(pipeline.buffer)}", flush=True)
-                time.sleep(0.1)
-            
-            # 训练
-            # 注意：这里需要传入正确的 ai 实例
-            # 简化版：直接调用 train_epochs
-            
-            # 统计
-            stats = pipeline.get_stats()
-            dt = time.perf_counter() - t0
-            
-            print(f"[iter {it}] games={stats['total_games']} "
-                  f"buffer={stats['buffer_size']} "
-                  f"queue={stats['queue_size']} "
-                  f"produced={stats['produced']} "
-                  f"consumed={stats['consumed']} "
-                  f"time={dt:.0f}s", flush=True)
-    
-    finally:
-        pipeline.stop()
-
-
 if __name__ == "__main__":
     # 测试代码
     import argparse

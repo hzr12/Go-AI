@@ -39,12 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.infer.builders import (
     _IN_CHANNEL_BUILDERS,
-    _STEM_WEIGHT_KEYS,
-    _SUPPORTED_IN_CHANNELS,
     _build_for_in_channels,
-    _katago_v7_net,
-    _state_key_sample,
-    _stem_in_channels,
     register_in_channels_builder,
 )
 from src.infer.core import GoAI, main

@@ -9,14 +9,8 @@
 import sys
 
 from src.formats.binio import (  # noqa: F401
-    _ASCII_MODEL_NAME_RE,
-    _EMPTY_F32,
-    _FLOAT_RE,
-    _INT_RE,
     _Reader,
-    _WS,
     _Writer,
-    _as_f32,
     BIN_MARKER,
     KatagoBinError,
     MAX_CHARS_BEFORE_AT,
@@ -31,15 +25,12 @@ from src.formats.binio import (  # noqa: F401
 )
 from src.formats.header import (  # noqa: F401
     _NAME_TO_ACTIVATION,
-    ACTIVATION_IDENTITY,
     ACTIVATION_MISH,
-    ACTIVATION_MISH_SCALE8,
     ACTIVATION_NAMES,
     ACTIVATION_RELU,
     ACTIVATION_SILU,
     BLOCK_KIND_TAGS,
     LATEST_MODEL_VERSION,
-    NUM_INPUT_META_CHANNELS,
     OLDEST_MODEL_VERSION,
     TRUNK_NORM_KIND_RMSNORM,
     TRUNK_NORM_KIND_STANDARD,
@@ -56,21 +47,12 @@ from src.formats.descriptors import (  # noqa: F401
     TransformerRMSNormDesc,
 )
 from src.formats.blocks import (  # noqa: F401
-    _AnyBlockDesc,
     Block,
     GlobalPoolingResidualBlockDesc,
     NestedBottleneckDesc,
     ResidualBlockDesc,
-    _trunk_mismatch,
-    _unused_bn,
-    _unused_rmsnorm,
-    read_block,
-    read_block_stack,
 )
 from src.formats.model import (  # noqa: F401
-    _DEFAULT_POST_PROCESS_MULTIPLIERS,
-    _block_has_transformer,
-    _read_strict_bool,
     ModelDesc,
     PolicyHeadDesc,
     SGFMetadataEncoderDesc,
@@ -79,9 +61,6 @@ from src.formats.model import (  # noqa: F401
 )
 from src.formats.serialize import (  # noqa: F401
     _inputs_version,
-    _iter_float_arrays,
-    _layer_shape,
-    _read_any,
     RoundtripReport,
     count_file_floats,
     count_parameters,

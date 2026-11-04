@@ -59,7 +59,6 @@ OFFICIAL_MODEL = os.path.join(
 )
 
 #: decompressed payload 的字节数与官方引擎日志里的参数量（独立来源，不是被测代码算的）
-OFFICIAL_PAYLOAD_LEN = 42_248_752
 OFFICIAL_PARAMS = 10_545_753
 
 # ---------------------------------------------------------------------------

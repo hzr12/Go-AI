@@ -11,11 +11,7 @@
 对外唯一入口仍是旧路径 facade：``from src.search.mcts import MCTS``。
 """
 
-import math
 import time
-import threading
-from dataclasses import dataclass, field
-from typing import List, Optional
 
 import numpy as np
 
@@ -140,7 +136,6 @@ class MCTSEvalMixin:
                                      prev_prev_board=prev_prev_board)[0]
 
 
-
     def _forward_level(self, nodes):
         """对一批节点批量前向，返回 (policies(B,A), values(B,))。
 
@@ -150,7 +145,6 @@ class MCTSEvalMixin:
         """
         return lookahead_mod.forward_level(self.ai, nodes, self._in_channels(),
                                           self.n_actions)
-
 
 
     def _eval_children(self, board, to_play, leaf, moves, priors=None):
