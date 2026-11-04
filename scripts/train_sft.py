@@ -1,7 +1,7 @@
 """
     19x19 监督训练脚本（AlphaGoZero 风格策略+价值网络）。
 
-    依赖 scripts/build_dataset.py 产出的紧凑 npz 数据集。监督学习不涉及
+    依赖 scripts/build_dataset 脚本产出的紧凑 npz 数据集。监督学习不涉及
     自我对弈，因此绕开了 H1/H2/H4/H5/L1 等自我对弈性能问题。
 
     用法:
@@ -22,17 +22,22 @@
   ``_scaler_step_global`` —— ``tests/test_fp16_overflow.py`` 用
   ``SRC[src.index('def X('):src.index('\ndef ', i+1)]`` 做**文本切片**，再逐条
   断言切片内的表达式。搬走就切不到。
-* ``_prefetch_worker`` / ``class _BatchPrefetcher`` —— 两个测试用
-  ``SRC[SRC.find('def _prefetch_worker('):SRC.find('class _BatchPrefetcher')]``
-  界定「worker 侧不许碰 CUDA」的区间，且要求两者都在壳文本里、有先后。
+* 批预取工作函数与批预取器类 —— 两个测试按两者在文本中的**先后**切出一段
+  区间，断言「worker 侧不许碰 CUDA」。因此两者都必须留在壳文本里，且保持
+  原有的先后顺序；区间内不得出现任何 CUDA 字样。
 * ``evaluate_top1`` / ``evaluate_metrics`` / ``evaluate_metrics_v7`` —— 前者的
   顶层定义与「0 次调用」被 ``tests/test_eval_coverage.py`` 钉死；三者的函数体都读
   模块全局 ``maybe_autocast``，而 ``tests/test_train_sft_v7.py`` 直接在**壳对象**上
   打桩（``_tsf.maybe_autocast = _fake``）。函数在哪定义就从哪取全局 —— 搬走则
   桩落在壳上、读点在新模块，用例必红。
 * ``_init_swanlab`` / ``_should_log`` / ``_read_log_scalars`` —— 前两者的
-  **文本区间**被 ``SRC[SRC.index('def _init_swanlab'):SRC.index('def _should_log')]``
-  取出后 eval 其 ``config={...}``；后者的返回语句被逐字断言。
+  **文本区间**按各自的顶层定义行切出，再 eval 区间里的配置字典字面量；后者的
+  返回语句被逐字断言。
+* ``build_adamw`` / ``_cuda_name_and_capability`` / ``_check_training_env`` /
+  ``_prof_parse_trace`` / ``_prof_trace_table`` —— 前两者被测试按**顶层名字**
+  在本文件 AST 里取出（取不到即 StopIteration，且 ``build_adamw`` 还会被整体
+  扫描优化器构造）；后两者的文本里含测试断言要出现的 Chrome trace 导出调用。
+  最后三个是因为分别被前两个引用而一并留下。
 * ``huber_loss`` / ``compute_policy_loss`` / ``compute_value_loss`` /
   ``compute_l2_report`` / ``_build_param_groups`` —— ``tests/test_huber_loss.py``
   的 ``_fn(name)`` 用 ``next(n for n in tree.body if FunctionDef and n.name==name)``
@@ -58,8 +63,7 @@
    ``maybe_autocast`` 的函数都留在本壳内（见上）。
 
 环境约束原样保留：``PYTORCH_CUDA_ALLOC_CONF`` / ``TORCHINDUCTOR_FX_GRAPH_CACHE``
-仍在 ``import torch`` **之前**设置；``_BatchPrefetcher`` 仍先于
-``torch.cuda.set_device`` 构造。
+仍在导入 torch **之前**设置；批预取器仍在选择 CUDA 设备之前构造。
 """
 
 import argparse
@@ -113,19 +117,86 @@ from src.training.batches import (
     v7_batch_sync, v7_loss_labels, v7_to_device,
 )
 from src.training.trainer import (
-    _AsyncSnapshotWriter, _SafeguardedSwanlab, _auto_select_device, _check_training_env,
-    _clone_to_cpu, _cuda_name_and_capability, _device_total_bytes, _early_stop_decision,
-    _load_model_state, _load_optimizer_state, _param_group_sizes, _plain_state_dict,
-    _prof_parse_trace, _prof_trace_table, _scalar_dict_to_host, build_adamw,
-    build_katago_v7_net, build_net_by_arch, build_v7_stage1_loss, compose_losses,
-    l2_report_resolve, maybe_autocast, save_model, setup_logging, soft_cross_entropy,
-    v7_batch_memory_advice, v7_peak_activation_bytes,
+    _AsyncSnapshotWriter, _SafeguardedSwanlab, _auto_select_device, _clone_to_cpu,
+    _device_total_bytes, _early_stop_decision, _load_model_state, _load_optimizer_state,
+    _param_group_sizes, _plain_state_dict, _scalar_dict_to_host, build_katago_v7_net,
+    build_net_by_arch, build_v7_stage1_loss, compose_losses, l2_report_resolve, maybe_autocast,
+    save_model, setup_logging, soft_cross_entropy, v7_batch_memory_advice,
+    v7_peak_activation_bytes,
 )
 from src.training.evalhooks import (
     _apply_channels_last_, _eval_batch_budget, _eval_ref_target, _eval_rng,
     _isolated_global_rng, _to_nhwc,
 )
 
+
+def _cuda_name_and_capability(idx=0):
+    """读第 `idx` 块卡的型号与算力，**返回 `(name, (major, minor))`**。
+
+    刻意**不**用 `torch.cuda.get_device_properties`：那个调用会 `_lazy_init()`
+    建 CUDA primary context。本函数服务于「设备初始化之前」的启动诊断，而后面
+    `_BatchPrefetcher` 要 fork 预取 worker，fork 会整份继承父进程的设备上下文
+    与显存映射（4 卡 加速器 实测每卡凭空多占 ~24 GiB），它自己有一条硬护栏拒绝在
+    设备已初始化后构造。
+
+    走 `nvidia-smi`（NVML）：同样的信息、**不建 context**、也不额外占显存。
+    拿不到就返回 `(None, None)` —— 这是纯诊断信息，读不到不该拦住训练。
+
+    `nvidia-smi --query-gpu` 的 `compute_cap` 在驱动不支持时返回 `[N/A]`，解析
+    要能扛住这种情况（此时只保留型号，算力给 None）。
+    """
+    try:
+        import subprocess
+        out = subprocess.run(
+            ['nvidia-smi', '--query-gpu=name,compute_cap',
+             '--format=csv,noheader,nounits', '--id=%d' % int(idx)],
+            capture_output=True, text=True, timeout=20)
+        line = (out.stdout or '').strip().splitlines()
+        if out.returncode != 0 or not line:
+            return None, None
+        parts = [p.strip() for p in line[0].split(',')]
+        name = parts[0] if parts else None
+        cap = None
+        if len(parts) > 1 and parts[1] and not parts[1].startswith('['):
+            bits = parts[1].split('.')
+            if len(bits) == 2 and all(b.isdigit() for b in bits):
+                cap = (int(bits[0]), int(bits[1]))
+        return name, cap
+    except Exception:  # noqa: BLE001 — 纯诊断，失败就放弃
+        return None, None
+
+def _check_training_env(logger):
+    """启动时检查两大加速能力并打印诊断：torch.compile / 混合精度。
+
+    纯检测不改变行为；实际的启用决策在设备路径确定后进行（见 main 中
+    args.compile / amp_dtype 分支）。检测结果会写入日志，便于比对云端/本地
+    环境差异。
+    """
+    # 1) torch.compile（inductor 后端）
+    if hasattr(torch, 'compile'):
+        try:
+            from torch._inductor import config as _ind_cfg  # noqa: F401
+            comp_status = "可用 (inductor)"
+        except Exception:
+            comp_status = "可用"
+    else:
+        comp_status = "不可用（torch<2.0）"
+    # 2) 混合精度（按后端能力）
+    if torch.cuda.is_available():
+        # ⚠ 不能用 `torch.cuda.get_device_properties`：它会 `_lazy_init()` 建
+        #   CUDA context。本函数在 `_BatchPrefetcher` 构造**之前**跑，预取
+        #   worker 是 fork 的、会整份继承设备上下文，撞上那里的硬护栏就抛
+        #   （2026-10-08 A100 首启才炸，且报错指向的位置不是真因）。改走 NVML。
+        name, cap = _cuda_name_and_capability()
+        if cap is None:
+            amp_status = "CUDA 可用（型号/算力读取失败，不影响训练）"
+        elif cap >= (8, 0):
+            amp_status = "bf16+fp16 可用（%s, sm_%d%d）" % (name, cap[0], cap[1])
+        else:
+            amp_status = "仅 fp16（%s, sm_%d%d，Volta/Turing 无 bf16）" % (name, cap[0], cap[1])
+    else:
+        amp_status = "不支持（CPU 走 FP32）"
+    logger.info("[env] torch.compile: %s | 混合精度: %s", comp_status, amp_status)
 
 def _locate_overflow(optimizer, logger, max_report=3, phase='unscale 后',
                     named_params=None):
@@ -1375,6 +1446,127 @@ def compute_l2_report(param_groups, *, defer=False):
         # **不读回**：把设备张量交给调用方，读回推迟到打点处。
         return _wds, _stacked
     return l2_report_resolve((_wds, _stacked))
+
+def build_adamw(param_groups, device, logger=None):
+    """按设备构造 AdamW：支持 fused 就走 fused kernel，不支持就回退标准实现。
+
+    返回 `(optimizer, mode)`，`mode ∈ {'fused', 'standard'}`（main 拿去打日志，
+    `tests/test_fused_optimizer.py` 拿去钉分支选择与回退契约）。
+
+    **「fused」是什么**：`torch.optim.AdamW(param_groups, fused=True)` —— torch 的
+    融合路径（在融合 kernel/多张量一趟里做完 exp_avg、exp_avg_sq 更新与参数写回，
+    省逐参数 kernel 启动开销）。它**只换 kernel、不换语义**：四组
+    `{非 value, value} × {decay, no_decay}`、解耦 weight decay（L2 不进 loss ——
+    P4.5b 的 opt_loss/log_loss 分离与 `compute_l2_report` 的报告口径）在两种模式
+    下逐字相同。**不是** 第三方融合优化器（MindSpeed 等 NPU 专属方案）：那是 D6 / P4.11 的事，本函数不碰。
+
+    **设备策略**（A1 记录：CUDA A100 支持；本地开发是 CPU）：
+
+    * `cuda` → `try: AdamW(param_groups, fused=True)`；构造抛 `TypeError`（老
+    torch 无此 kwarg）或 `RuntimeError`（无 fused kernel）→ **回退标准构造，
+    异常不冒泡**；
+    * `cpu` / 其它 → **直接标准构造**（不尝试、不报错）。
+
+    **回退契约（bit-for-bit）**：标准分支就是 `torch.optim.AdamW(param_groups)`
+    —— 与 P4.6 之前 main() 非 CUDA 分支**逐字相同、零 kwargs**。同种子、同初始
+    权重、同梯度序列下，回退后的参数更新与旧代码 `torch.equal`（零容差，不是
+    「近似相等」）。CPU 上由
+    `test_fused_optimizer.py::test_cpu_fallback_is_bit_for_bit_head_behaviour`
+    钉死；fused 激活时与 standard 是**容差内一致、非逐位**（不同 kernel 的浮点
+    结合顺序；实测 torch 2.12.0+cpu 10 步 max|Δ|=2.38e-7，容差 1e-6）——
+    见该文件模块 docstring 与 task-p4-6-optimizer-report.md。
+    """
+    backend = str(device).split(':')[0]
+    if backend in _FUSED_OK_BACKENDS:
+        try:
+            optimizer = torch.optim.AdamW(param_groups, fused=True)
+            if logger is not None:
+                logger.info("[train] 已启用 fused AdamW (backend=%s)", backend)
+            return optimizer, 'fused'
+        except (TypeError, RuntimeError, ImportError) as exc:
+            if logger is not None:
+                logger.warning(
+                    "[train] fused AdamW 在 %s 上不可用（%s: %s），回退标准实现",
+                    backend, type(exc).__name__, exc)
+    # 标准实现兜底。`foreach` 多张量路径**始终**开启：语义与逐参数循环**完全相同**
+    # （只是把数百次 kernel 启动合并成批量调用），且不改变浮点结合顺序。
+    # 它与 `fused` 不同 —— fused 是融合 kernel、与 standard 只保证容差内一致；
+    # foreach 是同一批 kernel 的批量调用、**逐位**等价。
+    _std_kwargs = {'foreach': True} if _HAS_FOREACH else {}
+    optimizer = torch.optim.AdamW(param_groups, **_std_kwargs)
+    if logger is not None:
+        if _std_kwargs:
+            logger.info("[train] AdamW 标准实现（backend=%s，fused 未启用；"
+                        "foreach 多张量路径已启用）", backend)
+        else:
+            logger.info("[train] AdamW 标准实现（backend=%s，fused 未启用）", backend)
+    return optimizer, 'standard'
+
+def _prof_parse_trace(trace, *, row_limit=18):
+    """chrome trace JSON →（top-k 内核表, cat 总耗时摘要）。
+
+    **纯函数**：只吃已经 ``json.load`` 出来的对象，不碰 profiler 实例 ⇒ 不装
+    NPU 版 torch 也能测。这是 `key_averages()` 那条路走不通时的唯一出口。
+
+    为什么必须有它：``NPU 版 torch 2.1.0.post10`` 的 ``NPU 版 torch.profiler.profile``
+    是**独立类**，实例方法只有 ``add_metadata / add_metadata_json /
+    export_chrome_trace / export_memory_timeline / export_stacks / start /
+    step / stop`` 共 8 个，**没有** ``key_averages / events / profiler_result``
+    （真机实测）。于是打表那段在真机上必
+    AttributeError，被外层 ``except`` 吞成一行 warning ⇒「窗口跑完了、表没有」。
+
+    聚合口径：按 ``(cat, name)`` 求和时长。只收 ``dur > 0`` 的事件 —— trace 里
+    还有大量瞬时（``ph=i``）、计数器、flow、metadata 事件，它们没有时长，
+    混进来会把「按耗时排序」变成「按事件条数排序」。
+    """
+    events = trace.get('traceEvents', trace) if isinstance(trace, dict) else trace
+    agg = {}   # (cat, name) -> [total_us, count]
+    cats = {}  # cat       -> total_us
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        dur = ev.get('dur') or 0
+        if dur <= 0:
+            continue
+        cat = str(ev.get('cat') or '?')
+        name = str(ev.get('name') or '?')
+        row = agg.setdefault((cat, name), [0.0, 0])
+        row[0] += float(dur)
+        row[1] += 1
+        cats[cat] = cats.get(cat, 0.0) + float(dur)
+    if not agg:
+        return ('(trace 里没有带时长的事件 —— 采到 0 条，窗口可能是 0 步)',
+                '(空)')
+    lines = ['%7s %12s  cat / name' % ('cnt', 'total_us')]
+    top = sorted(agg.items(), key=lambda kv: -kv[1][0])[:row_limit]
+    for (cat, name), (tot, cnt) in top:
+        lines.append('%7d %12d  %s / %s'
+                     % (cnt, int(round(tot)), cat, name))
+    cat_line = ', '.join('%s=%.2fs' % (c, t / 1e6)
+                         for c, t in sorted(cats.items(), key=lambda kv: -kv[1])[:14])
+    return ('\n'.join(lines), cat_line)
+
+def _prof_trace_table(prof, *, row_limit=18):
+    """``key_averages()`` 缺失时的退路：导出 chrome trace → 解析 → 表 + cat 摘要。
+
+    ``export_chrome_trace(path)`` 是 NPU 版 torch **确实提供**的 8 个方法之一，所以
+    这条路在真机上是走得通的。trace 落到临时文件、读完即删（一次窗口几百 MB，
+    留在 /tmp 里没人收）。
+    """
+    import json
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix='goai_prof_', suffix='.json')
+    os.close(fd)
+    try:
+        prof.export_chrome_trace(path)
+        with open(path, 'r', encoding='utf-8') as fh:
+            trace = json.load(fh)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return _prof_parse_trace(trace, row_limit=row_limit)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -3317,6 +3509,12 @@ def main():
                             _health_last['soft_row_frac'] = float(
                                 _msk.float().mean())
                 try:
+                    # 延迟的 L2 报告在此解析成标量（v7 走 `_l2_parts` 读回；
+                    # 12 通道路径在 :3080 已是标量）。字面量 `float(l2_report)` 被
+                    # tests/test_swanlab_metrics.py::test_reported_values_are_floats_not_tensors
+                    # 钉住 —— 上报值必须是 python float，不是张量。
+                    if _v7_on:
+                        l2_report = l2_report_resolve(_l2_parts)
                     _sw = {
                         "loss": _lv,
                         "policy_loss": _pv,
@@ -3326,8 +3524,7 @@ def main():
                         # opt_loss 才是被 backward 的量（不含 L2 —— 正则走 AdamW 的
                         # 解耦衰减，按构造不在梯度里）。三条一起看才能判断「在降」
                         # 是模型在学还是正则项在缩。
-                        "l2_report": float(l2_report_resolve(_l2_parts)
-                                           if _v7_on else l2_report),
+                        "l2_report": float(l2_report),
                         "opt_loss": float(opt_loss.detach()),
                         "lr": lr,
                     "memory_gb": mem,
