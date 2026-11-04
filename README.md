@@ -28,7 +28,9 @@
 ## 1. 快速开始
 
 **所有可跑命令在 [`run.txt`](run.txt)**（一屏：环境 → 数据 → 打标签 → 训练 → 推理）。
-本文件不复述命令，只讲**为什么这样设计**、**踩过什么坑**、**哪里会静默出错**。
+云端三段 SFT 训练入口是根目录的 [`run.sh`](run.sh) / [`run_b.sh`](run_b.sh) / [`run_c.sh`](run_c.sh)
+（每段一段 `exec python scripts/train_sft.py ...`，A 段从零、B 段续训 + 软标签、C 段吃
+`data/stdata`）；本文件不复述命令，只讲**为什么这样设计**、**踩过什么坑**、**哪里会静默出错**。
 
 设计文档（**注意：`docs/` 已被 `.gitignore` 排除，不在版本控制内**）：
 
@@ -570,9 +572,11 @@ B/C 段覆盖它**正是蒸馏的目的**。K=3 只在「同一部位两个 poli
 10. **NPU 融合注意力已移除。** NPU 支持于 2026-10 彻底下线，相关融合注意力探针、
     `head_dim` 支持集、`force_math` 等仅针对 NPU 的判断不再适用。CUDA 走 SDPA /
     FlashAttn，`head_dim` 不受 {16,32,64} 限制；V7 注意力显存按 CUDA SDPA 实测标定。
-11. **`run.py` 的 `default_argv` 是旧代残留** —— 仍带 `--compile-mode reduce-overhead`
-    （走 CUDA Graphs，维持不归还的私有内存池，临界 batch 下直接 OOM）。
-    **别照抄 `python run.py sft` 的默认值。**
+11. **`run.py` 已删除**（2026-11 入口迁移）。本地旧 dispatcher 的 `default_argv`
+    仍带 `--compile-mode reduce-overhead`（走 CUDA Graphs，维持不归还的私有内存池，
+    临界 batch 下直接 OOM），且与云端实际入口（run*.sh）长期分叉。
+    **训练入口现在只有 `run.sh` / `run_b.sh` / `run_c.sh` 与直接
+    `python scripts/train_sft.py ...`，别再找 run.py。**
 12. **显存结论都标着「旧代」。** run.txt 里那张 4 卡账本是 v21 时代
     （184 通道）量的；V7 是 256 通道，换硬件前必须重新标定并先跑 50 步 smoke。
     ⚠ **2026-10-05 实测：`v7_batch_memory_advice` 低估约 3.2 倍** —— 它预测
