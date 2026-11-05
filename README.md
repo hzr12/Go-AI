@@ -30,7 +30,9 @@
 **所有可跑命令在 [`run.txt`](run.txt)**（一屏：环境 → 数据 → 打标签 → 训练 → 推理）。
 云端三段 SFT 训练入口是根目录的 [`run.sh`](run.sh) / [`run_b.sh`](run_b.sh) / [`run_c.sh`](run_c.sh)
 （每段一段 `exec python scripts/train_sft.py ...`，A 段从零、B 段续训 + 软标签、C 段吃
-`data/stdata`）；本文件不复述命令，只讲**为什么这样设计**、**踩过什么坑**、**哪里会静默出错**。
+`data/stdata`）。**2026-11-05 起三段均训练 b15 卷积版（`--arch conv`）并用 Muon 优化器
+（`--optimizer muon`，torch 自带实现，见 §8.4）**；本文件不复述命令，只讲**为什么这样设计**、
+**踩过什么坑**、**哪里会静默出错**。
 
 设计文档（**注意：`docs/` 已被 `.gitignore` 排除，不在版本控制内**）：
 
@@ -75,9 +77,10 @@ game_ids / game_weights` 等。V7 需要的 13 项里**11 项**能从这 10 列�
 
 ### 2.2 特征层 —— 22 空间 + 19 全局
 
-**训练时由预取器在 CPU 上实时算，不落盘。** 端口函数在 `src/data/feature_v7.py`
-与 `src/data/feature_v7_ladders.py`（**刻意不放 `go_rules.py`**，避免污染
-`feature_planes` / `feature_planes_batched` 所在的旧 17 通道实现）。
+**训练时由预取器在 CPU 上实时算，不落盘。** 端口函数在 `src/features/v7.py`
+与 `src/features/v7_ladders.py`（**刻意不放棋规包 `src/game/go/`**，避免污染
+`feature_planes` / `feature_planes_batched` 所在的旧 17 通道实现；
+旧路径 `src/data/feature_v7*.py` 仍是可 import 的兼容薄壳）。
 
 空间 22 通道：`on-board / pla / opp / 1-2-3 气 / ko-ban / 历史 5 手 / 梯子
 (ch14–17) / 当前区域(ch18,19)`。全局 19 通道：历史 pass 标志、`currentSelfKomi/20`、
@@ -92,20 +95,20 @@ ko 规则、计分制度、tax、encore、`passWouldEndPhase`、komi 奇偶三�
 
 ### 2.3 模型层
 
-**A→B→C 三段共用同一个模型**：`NbtTfNet`（22 输入通道 + 19 全局特征，5,562,121 参数）。
-旧的 12 通道 SE 结构已随代码一并删除。
+**A→B→C 三段共用同一个模型**：`NbtTfNet`（22 输入通道 + 19 全局特征），
+结构对齐官方 KataGo `b10c384h6nbttflrs`。旧的 12 通道 SE 结构已随代码一并删除。
 
-| | **V7（`NbtTfNet`，A/B/C 共用）** |
+| | **V7（`NbtTfNet`，A/B/C 共用，对齐官方 tf2-b10c384）** |
 |---|---|
 | 输入通道 | 22 空间 + 19 全局 |
-| 主干 | `C=256 M=128 H=4 F=384 B=11` nbt2 块 |
-| 归一化 | `fson` 固定方差标量 + `rsnh` 末端 RMSNorm，**全网无 BN** |
-| 头 | policy(K=2) + value(3 分类 + scoremean/stdev/lead) + ownership + scorebelief(842 桶) |
-| 参数量 | **5,562,121**（硬预算 5,850,000，余量 4.9%） |
-| 代码 | `src/networks/katago_v7.py` |
+| 主干 | `C=384 M=192 H=6 F=512 B=10` nbt2 块（每块 2 内层 attention+FFN，learnable RoPE） |
+| 归一化 | fixup 固定方差标量 + RMSNorm，**全网无 BN** |
+| 头 | policy(K=6) + value(3 分类 + scoremean/stdev/lead) + ownership + scorebelief(842 桶) |
+| 参数量 | **10,580,725**（核心 10,579,561 + sv3 训练专用 1,164；`tests/test_katago_v7_budget.py` 断言精确值） |
+| 代码 | `src/networks/katago/`（`net.py`/`blocks.py`/`heads.py`/`core.py`；旧路径 `src/networks/katago_v7.py` 为兼容薄壳） |
 
-`NbtTfNet` 已实现并通过预算测试（`tests/test_katago_v7_budget.py` 断言精确值
-5,562,121），`src/inference.py:177` 已 `register_in_channels_builder(22, ...)`。
+`NbtTfNet` 已实现并通过预算测试，`src/infer/builders.py:63` 已
+`register_in_channels_builder(22, ...)`（旧路径 `src/inference.py` 薄壳兼容）。
 
 **一份架构、两种数据源**（`load_from_path(--v7 1)` 按**数据布局**分派）：
 
@@ -219,7 +222,7 @@ kernel tiling（`ATTN_BLOCK_Q` 256 vs 128、`CHANNELSTRIDE` 2 vs 1），fp16 累
 
 ### 2.6 推理层
 
-`GoAI`（`src/inference.py`）按权重 stem 的形状读 `in_channels`，
+`GoAI`（`src/infer/core.py`；旧路径 `src/inference.py` 薄壳兼容）按权重 stem 的形状读 `in_channels`，
 再查构建器注册表（现役只有 `22 → NbtTfNet`）。
 **读不到可识别的 stem 键直接 `RuntimeError`，不静默猜一个通道数。**
 搜索侧 MCTS（PUCT + 批量叶子评估 + 虚拟损失）保留给 `webui` / `cli_play` /
@@ -234,8 +237,8 @@ kernel tiling（`ATTN_BLOCK_Q` 256 vs 128、`CHANNELSTRIDE` 2 vs 1），fp16 累
 | 流 | 内容 |
 |---|---|
 | **软标签流** | `permute_soft` / `soft_cross_entropy`（掩码 `0` 的行贡献恰好 0）/ `labels=True` 的 4 元组 + dict 契约 / `games.npz` sidecar 生成器（ply-20 锚点）|
-| **特征流** | `src/data/feature_v7.py`（气桶 / 历史 5 手 / `calculateArea`）+ `feature_v7_ladders.py`（ch14–17）+ `feature_v7_gather.py`（邻行 gather）**全部完成**，ch0–6/ch8/ch14/ch17 对官方 stdata 逐位 1.000000 |
-| **模型流** | `katago_v7.py` + `katago_v7_loss.py` + 22ch builder 已闭环，`train_sft.py --v7 1` 已接：**A/B/C 共用同一个模型**（见 [§2.3](#23-模型层)） |
+| **特征流** | `src/features/v7.py`（气桶 / 历史 5 手 / `calculateArea`）+ `src/features/v7_ladders.py`（ch14–17）+ `src/data/feature_v7_gather.py`（邻行 gather）**全部完成**，ch0–6/ch8/ch14/ch17 对官方 stdata 逐位 1.000000 |
+| **模型流** | `src/networks/katago/` + `src/training/loss.py` + 22ch builder 已闭环，`train_sft.py --v7 1` 已接：**A/B/C 共用同一个模型**（见 [§2.3](#23-模型层)） |
 
 ### 3.2 三个训练段
 
@@ -320,10 +323,10 @@ scale。没有这道闸门时，「训练死了但还在跑」—— 除 `loss=n
 | `games.npz` **产物** | ⚠️ **未生成** | 段 A 的 komi/score/rules 来源；需跑 `build_games_sidecar.py`（几十分钟） |
 | `kata_labels.npz`（段 B 蒸馏） | ✅ **已生成** | 157.5 MB，跑 `label_sgf.py` |
 | `soft_index.npz` | ✅ **已生成** | 160.5 MB，跑 `build_soft_index.py`；`--soft-index` 已接入训练侧 |
-| `feature_v7.py`（气桶 / 历史 5 手 / `calculateArea`） | ✅ | ch0–6/ch8 对 stdata 逐位 1.000000；**ch18/19 已知对不齐**（官方先提死子，本仓 `score()` 没有） |
-| `feature_v7_ladders.py`（ch14–17） | ✅ | 对官方 stdata **逐位 1.000000**（4,368 行）；梯子占特征耗时 99.8% |
-| `katago_v7.py`（5,562,121 参数） | ✅ | `tests/test_katago_v7_budget.py` 精确断言 |
-| 22ch builder 注册 | ✅ | `src/inference.py:177` |
+| `feature_v7.py`（气桶 / 历史 5 手 / `calculateArea`；今 `src/features/v7.py`） | ✅ | ch0–6/ch8 对 stdata 逐位 1.000000；**ch18/19 已知对不齐**（官方先提死子，本仓 `score()` 没有） |
+| `feature_v7_ladders.py`（ch14–17；今 `src/features/v7_ladders.py`） | ✅ | 对官方 stdata **逐位 1.000000**（4,368 行）；梯子占特征耗时 99.8% |
+| `katago_v7.py`（10,580,725 参数，对齐官方 tf2-b10c384；今 `src/networks/katago/`） | ✅ | `tests/test_katago_v7_budget.py` 精确断言 |
+| 22ch builder 注册 | ✅ | `src/infer/builders.py:63` |
 | 12 项 loss 装配 | ✅ | `tests/test_katago_v7_loss.py` 24 项 |
 | V7 端到端冒烟 | ✅ 跑过 | 40 步，11/12 项下降；`score_stdev` **−0.0%** |
 | **`train_sft.py` 切 22 通道** | ✅ **已做** | `--v7 1` 走 `NbtTfNet`；4 卡实跑（2026-10） |
@@ -347,7 +350,8 @@ scale。没有这道闸门时，「训练死了但还在跑」—— 除 `loss=n
 ### 5.1 散列口径只有一份
 
 `pos_hash_block` = **棋盘(361B) + to_play(1B) + ko(2B)**，三样都进哈希。
-**唯一事实来源 = `src/data/pos_hash.py`**；`probe0_join.py` / `label_sgf.py` /
+**唯一事实来源 = `src/data/pos_hash.py`**；`src/data_pipeline/join.py`（原
+`probe0_join`，Phase 0 库化）/ `label_sgf.py` /
 `build_soft_index.py` 全部 import 它。
 
 🔴 `to_play` 或 `ko` 错一个 ⇒ 探针实测 **0/5 匹配**，join **静默变成空**，
@@ -467,8 +471,10 @@ ladder 通道的可验证性因此被拆成两半（`katago/` 下无 `cpp/` 源�
 
 ### 5.10 `requirements.txt` 漏列 `scipy`（记账缺口）
 
-`src/data/feature_v7.py` 直接 `from scipy.ndimage import label, binary_dilation`，
-`src/game/go_rules.py` 另有 8 处 import，但 **`requirements.txt` 里没有 `scipy`**
+`src/features/v7.py`（旧路径 `src/data/feature_v7.py` 薄壳兼容）直接
+`from scipy.ndimage import label, binary_dilation`，
+`src/game/go/`（旧路径 `src/game/go_rules.py` 薄壳兼容）另有 8 处 import，但
+**`requirements.txt` 里没有 `scipy`**
 （同样漏了 `onnxruntime`）。新环境按 `pip install -r requirements.txt` 装完会
 在 import 时炸。
 
@@ -555,7 +561,8 @@ B/C 段覆盖它**正是蒸馏的目的**。K=3 只在「同一部位两个 poli
 实测改 `beta=1.0` 后 `score_stdev.mean()` **13.8599**、loss #7 **8.83**，
     **落在 δ=10 附近**；参数量不变（5,562,121），段 A 四目标**逐位不变**
     （段 A 权重为 0，此改动是为 B/C 段生效的）。
-    常量在 `katago_v7.py::SCORE_STDEV_SOFTPLUS_BETA`，**只改这一行即可**。
+    常量在 `src/networks/katago/core.py::SCORE_STDEV_SOFTPLUS_BETA`
+    （旧路径 `src/networks/katago_v7.py` facade 再导出），**只改这一行即可**。
 7. **`policy_entropy` 曾报负熵** ✅ 已改成真熵 `H`。原值是 `Σ p·log p = −H`，
    取值 `[−log 362, 0]`、随策略变锐而**上升** ⇒ 与指标名方向相反，读图必反。
    现取值 `[0, log 362]`（均匀 ≈ 5.89，锐化后下降），**换算关系 `新 = −旧`**。
@@ -596,3 +603,63 @@ B/C 段覆盖它**正是蒸馏的目的**。K=3 只在「同一部位两个 poli
     clipper 造的。排在 clip 之后就只能打出「溢出可能发生在已被释放的中间张量里」
     —— **那是工具的盲区，不是关于计算的结论**，而且它会把排查带偏到反向与 loss
     （2026-10-05 就被带偏过一次）。
+
+---
+
+## 8. 2026-11 重构后的包结构与验收（issue #1）
+
+### 8.1 包结构
+
+巨石脚本已全部拆进 `src/` 包，旧路径保留为**薄壳 facade**（`--help`/CLI 行为不变）：
+
+| 层 | 新位置（权威实现） | 旧路径（薄壳兼容） |
+|---|---|---|
+| 棋规/坐标/打分 | `src/game/go/` | `src/game/go_rules.py` |
+| 特征 | `src/features/v7.py`、`src/features/v7_ladders.py` | `src/data/feature_v7.py`、`src/data/feature_v7_ladders.py` |
+| 格式 | `src/formats/`（binio/header/blocks/…） | `src/data/katago_bin.py` |
+| 网络 | `src/networks/katago/`（core/blocks/heads/net） | `src/networks/katago_v7.py`、`src/networks/backbone.py` |
+| 推理 | `src/infer/`（builders/core） | `src/inference.py` |
+| 训练 | `src/training/`（trainer/batches/flags/loss/evalhooks/**muon**） | `scripts/train_sft.py`（CLI 薄壳，main 在壳内） |
+| 数据管道 | `src/data_pipeline/`（stdata_convert/join/crosscheck/fetch_core/leela_core/label_core/dataset_build/sidecar_core） | `scripts/{stdata_to_npz→已删,label_sgf,build_dataset,build_games_sidecar,fetch_games,process_leela}.py` |
+| WebUI | `src/webui/` | `scripts/webui.py` |
+| 自对弈 | `src/selfplay/` | `scripts/selfplay_train.py` |
+| 搜索 | `src/search/`（mcts 拆为 tree/sched/eval 薄壳组合） | `src/search/mcts.py`（facade） |
+
+`stdata→npz` 链路是**全新实现**（不拆旧脚本）：`src/data_pipeline/stdata_convert.py`
+（CLI `py -m src.data_pipeline.stdata_convert`），输出格式与 meta 结构和旧链路兼容。
+
+### 8.2 兼容红线（重构全程保持）
+
+1. 旧 checkpoint（`models/d_v7_a100.pth` 等）仍可加载（迁移钩子 + facade）。
+2. 现有 npz / stdata 数据集可读；`data/sgf_19x19_full.npz` **禁止重建**（id 复用 bug）。
+3. KataGo `.bin.gz` 导出格式不变（`scripts/export_katago_bin.py`）。
+4. CLI flag 名 / 默认值 / `--help` 语义不变（D1 门禁：`test_no_new_cli_params` 冻结旗标集合，新增必须留痕登记）。
+
+### 8.3 模拟数据 smoke 验收
+
+`tests/conftest.py` 默认把重 npz 加载重定向到 `data/mock_sft.npz`（512 行/5 局），
+`GOAI_USE_REAL_NPZ=1` 逃生门可走真实数据。双架构轻量验收命令：
+
+```bash
+PYTHONUTF8=1 py scripts/smoke_train_v7.py --arch nbt --steps 3 --rows 64
+PYTHONUTF8=1 py scripts/smoke_train_v7.py --arch conv --steps 3 --rows 64
+PYTHONUTF8=1 py -m pytest -q tests/ -k "katago or v7 or seki or conv or stdata"
+```
+
+task-22 的 save→reload→infer 闭环（进程内、batch 4、CPU）：双架构 strict 装载 +
+前向 allclose + 权重位移检查全过（nbt 10,576,501 参数 / conv 9,945,269 参数）。
+
+### 8.4 Muon 优化器（`--optimizer muon`，2026-11-05）
+
+`src/training/muon.py` 基于 **torch 自带 `torch.optim.Muon`**（数学零自研）：
+
+- **2D 矩阵**（Linear 权重等）→ Muon 组；**conv 4D 权重 / 3D 张量**（torch Muon
+  构造期强校验 `ndim==2`）→ 共享存储 2D 视图桥接（`p.detach().view(O,-1)`，
+  in-place 更新写回真参数，channels_last 权重先重排 contiguous）；**1D 参数**
+  （norm γ/β、bias）→ torch.optim.AdamW（保留原组 lr/wd 语义）。
+- `adjust_lr_fn='match_rms_adamw'`：Muon 更新 RMS 对齐 AdamW，两路共用 `--lr`
+  （run*.sh 沿用 0.00322，未重调）。
+- 单一 Optimizer 对象契约：`param_groups` 按引用合并（LR scheduler 改写直达）、
+  `state_dict` 为 `{'hybrid_format':1,'muon':…,'adamw':…}`；旧 AdamW 存档恢复时
+  告警跳过（换优化器续训干净）。
+- 权重 decay：Muon 侧解耦 `mul_(1-lr*wd)`；矩阵组沿用组内 wd（1e-4 / no_decay 0）。
