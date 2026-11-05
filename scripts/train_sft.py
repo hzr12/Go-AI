@@ -101,6 +101,7 @@ from src.data.dataset import SupervisedDataset
 from scripts.build_dataset import build
 
 
+from src.training.muon import build_muon
 from src.training.flags import (
     EVAL_SAMPLING_SEED, SOFT_INDEX_KEYS, V7_ACTION_SIZE, V7_BOARD_SIZE, V7_GLOBAL_CHANNELS,
     V7_RESIDENT_MB_PER_SAMPLE, V7_SPATIAL_CHANNELS, V7_STAGE1_SCORE_TERMS, V7_STAGE1_TERMS,
@@ -1581,6 +1582,11 @@ def main():
     ap.add_argument('--epochs', type=int, default=4)
     ap.add_argument('--lr', type=float, default=2e-3)
     ap.add_argument('--weight-decay', type=float, default=1e-4)
+    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon'],
+                    help='优化器：adamw（默认，fused 策略见 build_adamw）或 '
+                         'muon（torch 自带 Muon：2D 矩阵与 conv 4D 共享存储 '
+                         '2D 视图走 Muon，1D 参数走 AdamW，见 '
+                         'src/training/muon.py）')
     ap.add_argument('--board-size', type=int, default=19)
     ap.add_argument('--save-every', type=int, default=2000)
     ap.add_argument('--out', default='models/sft.pt')
@@ -2340,9 +2346,13 @@ def main():
     _opt_groups = _build_param_groups(model, args)
     # A1: CUDA(A100) 启用 fused AdamW（单 kernel 融合 param 更新，省启动开销）；
     # CPU 走默认实现。P4.6 起这段决策收进 build_adamw：设备策略、构造、回退契约
-    # （fused 不可用 ⇒ 标准实现，bit-for-bit 等于旧路径）集中在唯一入口，全模块
-    # 不再有第二处 AdamW 构造点。
-    optimizer, _opt_mode = build_adamw(_opt_groups, device, logger)
+    # （fused 不可用 ⇒ 标准实现，bit-for-bit 等于旧路径）集中在唯一入口；
+    # --optimizer muon 时走 src/training/muon.py（torch 自带 Muon + conv 2D
+    # 视图桥接 + 1D 参数 AdamW），那条路径的 AdamW 构造点也只在 muon.py 一处。
+    if getattr(args, 'optimizer', 'adamw') == 'muon':
+        optimizer, _opt_mode = build_muon(_opt_groups, device, logger)
+    else:
+        optimizer, _opt_mode = build_adamw(_opt_groups, device, logger)
     # zero_grad 用 set_to_none=True（省一次 memset，CUDA fused AdamW 亦支持）。
     _zero_set_none = True
     # BF16 后端（A100）下 use_scaler=False（BF16 不下溢，省去 loss scaling 的额外同步）；

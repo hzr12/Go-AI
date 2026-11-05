@@ -1666,6 +1666,12 @@ def test_no_new_cli_params():
         # ---- 2026-10-11 新增的 2 个 ----
         '--clip-every',                  # 稀疏梯度裁剪周期
         '--compile-fullgraph-probe',     # fullgraph 探针
+        # ---- 2026-11-05 新增 1 个（用户新指令：更换优化器为 Muon）----
+        # `--optimizer`：adamw（默认，行为逐位不变）/ muon（torch 自带
+        #   torch.optim.Muon：2D 矩阵与 conv 4D 共享存储 2D 视图走 Muon，
+        #   1D 参数走 AdamW，见 src/training/muon.py）。新增 flag 是唯一
+        #   不改默认语义的接法，故在此留痕。
+        '--optimizer',
     }
     got = set(kw)
     assert got == expected, (
@@ -1677,11 +1683,13 @@ def test_no_new_cli_params():
            f'{[k for k in kw if k in expected]}' if got == expected else ''))
     # 基线 = 69 那版（见 git 历史）
     #        − 2026-10-18 删掉的 5 个注意力/EMA 开关
-    #        ⇒ 64
-    assert len(expected) == 64, (
-        f'冻结的基线本身变了：{len(expected)} != 64'
+    #        + 2026-11-05 新增 1 个 --optimizer（用户新指令：更换优化器为
+    #          Muon；adamw 默认不变，见上方登记）
+    #        ⇒ 65
+    assert len(expected) == 65, (
+        f'冻结的基线本身变了：{len(expected)} != 65'
         f'（69 − 2026-10-18 删掉的 5 个：--use-ema / --flash-attn / --attn-online'
-        f' / --use-sdpa / --attn-query-chunk）')
+        f' / --use-sdpa / --attn-query-chunk + 2026-11-05 新增 1 个 --optimizer）')
     # 特别地：L2 系数不许有独立参数，label smoothing 也不许有第二个旋钮
     for banned in ('--l2-coef', '--l2-weight', '--weight-decay-l2',
                    '--l2-report', '--label-smoothing-ce'):
