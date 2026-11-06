@@ -295,7 +295,11 @@ class V7PackedDataset:
             dense = np.zeros((B, ACTION_SIZE), dtype=np.float32)
             rk = self._gather(prefix + '_rank', idxs).astype(np.int64, copy=False)
             pb = self._gather(prefix + '_prob', idxs).astype(np.float32, copy=False)
-            ok = (rk >= 0) & (rk < bs * bs)
+            # 合法动作 = 0..361：**pass（361）是真实的第 362 类**（与
+            # ``V7Dataset``/``dense_move_target`` 同口径，``ACTION_SIZE``）。
+            # 旧实现掩到 361（``bs*bs``），pass 目标被当 invalid：纯 pass 行的
+            # 计数全零 → 均匀兜底把质量加到动作 0（A1）——真 bug（2026-11-06 修）。
+            ok = (rk >= 0) & (rk < ACTION_SIZE)
             cnt = np.where(ok, pb, 0.0).astype(np.float64)
             cnt[cnt < 0] = 0.0
             den = cnt.sum(axis=1, keepdims=True)
@@ -319,12 +323,12 @@ class V7PackedDataset:
         soft_mask = np.ones(B, dtype=np.float32)
 
         rank = self._gather('policy_player_rank', idxs).astype(np.int64, copy=False)
-        valid = (rank >= 0) & (rank < bs * bs)
+        valid = (rank >= 0) & (rank < ACTION_SIZE)
         next_move = np.where(valid[:, 0], rank[:, 0], -1).astype(np.int64)
         next_move_opp = None
         if self._has('policy_opp_rank'):
             ro = self._gather('policy_opp_rank', idxs).astype(np.int64, copy=False)
-            ok_o = (ro >= 0) & (ro < bs * bs)
+            ok_o = (ro >= 0) & (ro < ACTION_SIZE)
             next_move_opp = np.where(ok_o[:, 0], ro[:, 0], -1).astype(np.int64)
         if permuted:
             for b in range(B):
@@ -372,7 +376,11 @@ class V7PackedDataset:
             return self._gather(key, idxs).astype(np.float32, copy=False)
 
         w = {
-            'policy': wcol('w_score'),          # policy_player 沿用 w_score
+            # policy_player 的权重是**独立列**（stdata: COL_W_POLICY_PLAYER），
+            # 不是 w_score：board 级打包文件不写该键 ⇒ 默认 1.0（policy 恒开，
+            # 与 V7Dataset 硬编码 1.0 一致）；旧实现沿用 w_score 会把「有 sb
+            # 标签 ⇔ policy 开」错误耦合（2026-11-06 修）。
+            'policy': wcol('w_policy_player', default=1.0),
             'policy_opp': wcol('w_policy_opp'),
             'ownership': wcol('w_ownership'),
             'score': wcol('w_score'),
