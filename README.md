@@ -142,11 +142,14 @@ A→B→C 的 `load_state_dict` 承接（strict 零缺失）。
 ### 2.5 导出到 KataGo 引擎
 
 `.bin.gz` 里存的不只是权重，还带一份**结构描述**，引擎完全按它去读每个数组。
-翻译逻辑在 `src/data/katago_export.py`，CLI 做包装 + **强制读回自检**：
+导出链路 2026-11 重写为 `src/data/ktbin.py`（**零 KataGo 依赖**，官方口径逐字对拍；
+旧翻译层 `src/data/katago_export.py` 已退役删除），CLI + **强制读回自检**：
 
 ```bash
 python scripts/export_katago_bin.py export --checkpoint models/ours.pth \
     --out tmp/coding/ours.bin.gz
+# 验收：官方模型 pth→bin 前后 SHA256 逐位一致（gzip 信封原样复用）
+python scripts/export_katago_bin.py roundtrip --in official.bin.gz
 # 用引擎验证。注意仓库里**没有** analysis.cfg —— 现成的是
 #   analysis_batch.cfg / analysis_example.cfg / default_gtp.cfg
 # 且 logDir 是**相对引擎 CWD** 的，父目录不存在时引擎会直接
@@ -206,7 +209,7 @@ kernel tiling（`ATTN_BLOCK_Q` 256 vs 128、`CHANNELSTRIDE` 2 vs 1），fp16 累
 官方模型表现一致 ⇒ 这是 v17 kernel 路径 + 该驱动 fp16 的性质，不是导出缺陷。
 影响面仅限自对弈数据引入 fp16 噪声，不影响训练正确性。
 
-三处被吸收的结构差异（详见 `katago_export.py` 模块 docstring）：
+三处被吸收的结构差异（详见 `src/data/ktbin.py` 模块 docstring）：
 
 1. **trunk 宽度不同** —— 我们 C=256/11 块，官方 b10c384 是 C=384/10 块，描述按我们自己的 cfg 生成。
 2. **attn/ffn 堆叠粒度不同** —— 官方 `BlockStack` 是 attn/ffn **交替**堆叠，

@@ -7,7 +7,11 @@ import re
 import torch
 import torch.nn as nn
 
-from src.networks.katago.blocks import NestedBottleneckTransformerBlock, NormMask
+from src.networks.katago.blocks import (
+    NestedBottleneckTransformerBlock,
+    NormMask,
+    RMSNormMaskSpatial,
+)
 from src.networks.katago.core import NBT_TF_CFG, init_weights
 from src.networks.katago.heads import PolicyHead, ValueHead
 
@@ -70,9 +74,23 @@ class NbtTfNet(nn.Module):
                 pos_len=self.board_size,
                 use_swiglu=True,
                 use_rope=True,
+                # p 侧 γ：官方 released b10 的 pre-BN 带真实 scale，等构网络需
+                # 能承载（cfg 键 `nbt_p_gamma=True` 时启用；默认关闭保持旧
+                # checkpoint 兼容）。
+                normactconvp_fixup_gamma=bool(c.get('nbt_p_gamma', False)),
             ))
 
-        self.norm_trunkfinal = NormMask(self.trunk_channels, fixup_use_gamma=False)
+        # trunk 末端归一化：三种官方变体。
+        # - 'fixup'（默认）      : NormMask 仅 beta（旧 checkpoint 契约，identity-BN 导出）
+        # - 'rms_spatial'        : 官方 RMSNormMask(spatial=True)——released b10
+        #                          的真实形态（.bin trunkNormKind=1 + spatial RMS）
+        self.trunk_final_norm = str(c.get('trunk_final_norm', 'fixup'))
+        if self.trunk_final_norm == 'rms_spatial':
+            self.norm_trunkfinal = RMSNormMaskSpatial(self.trunk_channels, eps=1e-6)
+        elif self.trunk_final_norm == 'fixup':
+            self.norm_trunkfinal = NormMask(self.trunk_channels, fixup_use_gamma=False)
+        else:
+            raise ValueError(f'未知 trunk_final_norm：{self.trunk_final_norm!r}')
         self.act_trunkfinal = nn.SiLU()
         self.policy_head = PolicyHead(self.trunk_channels, c['policy_channels'],
                                       c['gpool_channels'], config, 'silu')
@@ -102,7 +120,10 @@ class NbtTfNet(nn.Module):
             + self.linear_global(global_features).unsqueeze(-1).unsqueeze(-1)
         for block in self.blocks:
             x = x + block(x, mask=mask)
-        x = self.norm_trunkfinal(x, mask=mask)
+        if self.trunk_final_norm == 'rms_spatial':
+            x = self.norm_trunkfinal(x, mask=mask, mask_sum_hw=mask_sum_hw)
+        else:
+            x = self.norm_trunkfinal(x, mask=mask)
         x = self.act_trunkfinal(x)
 
         with torch.autocast('cuda', enabled=False):
@@ -166,9 +187,17 @@ class NbtTfNet(nn.Module):
         # 1) 输入层
         move('stem.weight', 'conv_spatial.weight')
         move('global_fc.weight', 'linear_global.weight')
-        # 2) trunkfinal：官方 fixup 无 gamma（fson 乘子语义无对应，DROP）
-        move('norm_trunkfinal.beta', 'norm_trunkfinal.beta', reshape4)
-        drop('norm_trunkfinal.gamma', '官方 trunkfinal 无 gamma（fson 乘子）')
+        # 2) trunkfinal：两种形态
+        #    - fixup（旧契约）：仅 β((1,C,1,1))，γ 是 fson 乘子 DROP；
+        #    - rms_spatial（官方 b10 变体）：γ/β 都是一维 (C,)，原样保留。
+        if self.trunk_final_norm == 'rms_spatial':
+            if 'norm_trunkfinal.gamma' in sd:
+                sd['norm_trunkfinal.gamma'] = sd['norm_trunkfinal.gamma'].reshape(-1)
+            if 'norm_trunkfinal.beta' in sd:
+                sd['norm_trunkfinal.beta'] = sd['norm_trunkfinal.beta'].reshape(-1)
+        else:
+            move('norm_trunkfinal.beta', 'norm_trunkfinal.beta', reshape4)
+            drop('norm_trunkfinal.gamma', '官方 trunkfinal 无 gamma（fson 乘子）')
         # 3) blocks
         for key in [k for k in list(sd.keys()) if k.startswith('blocks.')]:
             m = re.match(r'blocks\.(\d+)\.(.*)', key)
@@ -177,6 +206,9 @@ class NbtTfNet(nn.Module):
             n, rest = m.group(1), m.group(2)
             # 官方布局键（新训练的 checkpoint）原样保留，不做任何翻译。
             if rest.startswith(('blockstack.', 'normactconvp.', 'normactconvq.')):
+                continue
+            # ours-from-ktbin 的 p 侧 γ（cfg['nbt_p_gamma']）一直保留。
+            if rest == 'normactconvp.norm.gamma':
                 continue
             if rest.startswith('normact.'):
                 if rest == 'normact.beta':
@@ -292,7 +324,9 @@ def build_katago_v7_net(*, board_size=19, attn_dropout=None, cfg=None):
 
     - `attn_dropout` 仅为签名兼容保留（b10 官方 attention 无 dropout）；
     - `board_size` 改变 score-belief bin 数与 rope pos_len，参数量不变；
-    - `cfg` 覆盖 NBT_TF_CFG 的键（仅供测试/实验）；
+    - `cfg` 覆盖 NBT_TF_CFG 的键（仅供测试/实验）；两个关键变体键：
+        * `nbt_p_gamma=True`      —— pre-BN 承载逐通道 scale（官方 released 变体）
+        * `trunk_final_norm='rms_spatial'` —— 官方 RMSNormMask(spatial) trunk 尾
     - 注意 scripts/train_sft.py 有自己的同名 wrapper（返回 (model, cfg) 元组）。
     """
     c = dict(cfg or {})

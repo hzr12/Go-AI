@@ -48,6 +48,45 @@ class NormMask(nn.Module):
         return out
 
 
+class RMSNormMaskSpatial(nn.Module):
+    """官方 `RMSNormMask(spatial=True)`（model_pytorch.py:204-278）的空间分支。
+
+    数学（官方逐字）::
+
+        mean_sq = Σ(x²·mask) / (c_in·mask_sum + eps)      # 每样本一个标量
+        rms     = sqrt(mean_sq + eps)
+        out     = x / rms
+        return  (out·gamma.view(1,-1,1,1) + beta.view(1,-1,1,1)) · mask
+
+    官方 released `b10c384h6nbttflrs` 的 trunk final 正是这一层（.bin 里
+    `trunkNormKind=1` + spatial RMSNormDesc，gamma/beta 均已训练）。参数形状
+    与官方一致为一维 `(c_in,)`，`state_dict` 键 = `gamma` / `beta`（官方键）。
+    eps 固定 1e-6（官方 RMSNormMask 硬编码）。
+    """
+
+    def __init__(self, channels, eps=1e-6):
+        super().__init__()
+        self.c_in = int(channels)
+        self.eps = float(eps)
+        self.gamma = nn.Parameter(torch.ones(self.c_in))
+        self.beta = nn.Parameter(torch.zeros(self.c_in))
+
+    def forward(self, x, mask=None, mask_sum_hw=None):
+        n, c, h, w = x.shape
+        if mask is None:
+            mask = torch.ones_like(x[:, :1])
+            mask_sum_hw = mask.new_full((n, 1, 1, 1), float(h * w))
+        if mask_sum_hw is None:
+            mask_sum_hw = mask.float().sum(dim=(2, 3), keepdim=True)
+        xf = x.float()
+        mean_sq = (xf * xf * mask.float()).sum(dim=(1, 2, 3), keepdim=True) \
+            / (self.c_in * mask_sum_hw.float() + self.eps)
+        rms = torch.sqrt(mean_sq + self.eps)
+        out = xf / rms
+        out = out * self.gamma.view(1, -1, 1, 1) + self.beta.view(1, -1, 1, 1)
+        return (out * mask.float()).to(x.dtype)
+
+
 class NormActConv(nn.Module):
     """官方 norm→act→conv 三明治（model_pytorch.py:628，fixup 分支）。"""
 
@@ -203,13 +242,19 @@ class NestedBottleneckTransformerBlock(nn.Module):
     """
 
     def __init__(self, name, internal_length, c_main, c_mid, config, activation,
-                 pos_len, use_swiglu=True, use_rope=True):
+                 pos_len, use_swiglu=True, use_rope=True,
+                 normactconvp_fixup_gamma=False):
         super().__init__()
         if not use_swiglu:
             raise ValueError('b10c384h6nbttflrs 固定 use_swiglu=True')
         self.name = name
         self.internal_length = int(internal_length)
-        self.normactconvp = NormActConv(c_main, c_mid, activation, fixup_use_gamma=False)
+        # p 侧 gamma：官方 released_{b10} 的 pre-BN 带真实逐通道 scale（fixup
+        # 训练态无 gamma，但**等构再训练/官方等效表示**要求 γ_p 可承载那组
+        # scale —— gamma_weight_decay_center_1 约定 forward = x·(γ+1)+β，
+        # γ 初始化 0 = 恒等）。默认 False 保持与旧 checkpoint 逐键兼容。
+        self.normactconvp = NormActConv(c_main, c_mid, activation,
+                                        fixup_use_gamma=bool(normactconvp_fixup_gamma))
         # 注意：stack 内块工作在 c_mid 宽度上，head-dim 默认值按 c_mid 算
         # （官方 b10：192/6=32，rope_freqs (6,16,2)；用 c_main(384) 算会得 64）
         num_heads = int(config.get('transformer_heads', c_mid // 32))
@@ -235,6 +280,11 @@ class NestedBottleneckTransformerBlock(nn.Module):
         for block in self.blockstack:
             block.initialize(inner_scale)
         self.normactconvq.initialize(0.0)
+        # p 侧 γ（若启用）：官方 γ_gwdc1 约定 = 初始 0（恒等），权重衰减不拉走；
+        # forward 语义 = x·(γ+1)+β。q 侧 γ 已由 NormMask(fixup_use_gamma=True)
+        # 置 0，无需再动。
+        if self.normactconvp.norm.fixup_use_gamma:
+            nn.init.zeros_(self.normactconvp.norm.gamma)
 
     def forward(self, x, mask=None, **_ignored):
         out = self.normactconvp(x, mask=mask)
