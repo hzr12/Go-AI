@@ -29,6 +29,7 @@ import sys
 import os
 import time
 import queue
+import traceback
 import multiprocessing as mp
 from multiprocessing import Process, Queue, Value
 from typing import Dict, Any, Optional
@@ -36,6 +37,11 @@ from typing import Dict, Any, Optional
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import numpy as np
+
+#: A3（2026-11-08）：worker 连续失败 N 局即判定「每局必失败」，回传最后一次
+#: traceback 并退出进程（父进程立即抛错而不是等 30 分钟 max_wait）。单次偶发
+#: 失败不触发（成功一局即清零）。
+_MAX_CONSECUTIVE_FAILURES = 5
 
 
 class AsyncDataQueue:
@@ -50,15 +56,29 @@ class AsyncDataQueue:
         }
         self.closed = False
     
-    def put(self, data: Dict[str, Any]):
-        """放入数据（带统计）。"""
+    def put(self, data: Dict[str, Any], timeout: Optional[float] = None):
+        """放入数据（带统计）。
+
+        A4（2026-11-08）：旧实现 `put(timeout=0.1)` —— 训练端偶发慢消费
+        （长 epoch / swap）时，队列满只计 errors、**整局白扔**：一局生成算力
+        与一整批训练数据就这么静默蒸发。新实现带反压：默认阻塞直到有空间
+        （put 是生产端的事务，宁可慢不要丢），给 timeout 时超时才计 errors。
+
+        为什么不用 put_nowait：丢弃发生在训练端「暂时消费不动」的场景，此时
+        生成端慢下来（反压）正是想要的行为 —— 让 GPU 训练成为节拍器。
+        """
         try:
-            self.queue.put(data, timeout=0.1)
+            if timeout is None:
+                self.queue.put(data)
+            else:
+                self.queue.put(data, timeout=timeout)
             with self.stats['produced'].get_lock():
                 self.stats['produced'].value += 1
         except queue.Full:
             with self.stats['errors'].get_lock():
                 self.stats['errors'].value += 1
+            print(f"[async] worker {data.get('gid', '?')} 整局结果因队列满被丢弃"
+                  f"（errors={self.stats['errors'].value}）", flush=True)
     
     def get(self, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
         """获取数据（带统计）。"""
@@ -115,37 +135,86 @@ class SelfPlayWorker(Process):
         self.progress_cb = progress_cb
         
     def run(self):
-        """进程主循环。"""
+        """进程主循环。
+
+        A3（2026-11-08）：旧实现 `except Exception: time.sleep(0.1)` 无限重试 ——
+        「每局必失败」的错误（模型加载失败/规则断言/配置错误）会让 worker 永远
+        存活、永远不产出，父进程只能靠 1800s max_wait 兜底后报一句「没产出」，
+        真因（traceback）被吞。现在：**连续**失败计满 `_MAX_CONSECUTIVE_FAILURES`
+        次 → 把最后一次的 traceback 放进 `{'gid','error'}` 回传（父进程
+        `_poll_worker_results` 同款语义立即抛 RuntimeError），然后退出进程。
+        一次成功对局把计数清零：偶发单局崩溃不许触发判定。
+        """
         # 每个进程独立加载模型（绕过 GIL）
         from src.inference import GoAI
-        if self.onnx_model:
-            ai = GoAI(
-                model_path=self.onnx_model,
-                board_size=self.args.board_size,
-                device='cpu',
-                use_amp=False
-            )
-        else:
-            ai = GoAI(
-                model_path=self.model_path,
-                board_size=self.args.board_size,
-                device='cpu',
-                use_amp=True
-            )
-        
-        
+        consecutive_failures = 0
+        last_error = None
+        try:
+            if self.onnx_model:
+                ai = GoAI(
+                    model_path=self.onnx_model,
+                    board_size=self.args.board_size,
+                    device='cpu',
+                    use_amp=False
+                )
+            else:
+                # A5：CPU worker 上 use_amp 无意义（autocast 只在 cuda 生效），
+                # 且 worker 应只吃 CPU —— GPU 归主进程训练用（主文件同步改）。
+                ai = GoAI(
+                    model_path=self.model_path,
+                    board_size=self.args.board_size,
+                    device='cpu',
+                    use_amp=False
+                )
+        except BaseException:
+            # 模型加载失败是「每局必失败」的-root-cause：不进对局循环，直接
+            # 回传 traceback 让父进程立即报错（与 _selfplay_worker 同语义）。
+            self.data_queue.put({'gid': self.worker_id, 'worker': self.worker_id,
+                                 'error': traceback.format_exc()})
+            return
+
         n_actions = self.args.board_size * self.args.board_size + 1
         max_moves = self.args.max_moves or 3 * self.args.board_size * self.args.board_size
-        
+
         game_id = self.worker_id
-        
+        # B4（2026-11-08）：模型热更新 —— 每局开始前检查权重文件 mtime，变化则
+        # 重新加载 ai。收益：worker 不再用 iter 开头冻结的旧权重下整轮对局
+        # （off-policy 的主要来源，main 里已有 _ppo_async_warned 告警），且此
+        # 改动不动流水线生命周期（stop/start 重建语义由 lifecycle 测试钉死）。
+        # 注意：重载不成功（文件半写）时退回旧模型继续，不中断流水线。
+        _cur_mtime = None
+        if self.model_path and os.path.exists(self.model_path):
+            try:
+                _cur_mtime = os.path.getmtime(self.model_path)
+            except OSError:
+                _cur_mtime = None
+
         while not self.stop_event.is_set():
+            # B4：每局开始前查 mtime —— 权重文件被主进程覆盖过就热重载。
+            if self.model_path and _cur_mtime is not None:
+                try:
+                    _new_mtime = os.path.getmtime(self.model_path)
+                except OSError:
+                    _new_mtime = _cur_mtime
+                if _new_mtime != _cur_mtime:
+                    _cur_mtime = _new_mtime
+                    try:
+                        from src.inference import GoAI as _GoAI
+                        new_ai = _GoAI(model_path=self.model_path,
+                                       board_size=self.args.board_size,
+                                       device='cpu', use_amp=False)
+                        ai = new_ai
+                        print(f"[async] worker {self.worker_id} 已热重载新权重",
+                              flush=True)
+                    except Exception as e:
+                        print(f"[async] worker {self.worker_id} 热重载失败"
+                              f"（继续用旧权重）: {e}", flush=True)
             try:
                 # 运行一局自对弈
                 game_data, score = self._play_one_game(
                     ai, n_actions, max_moves
                 )
-                
+
                 # 放入队列
                 self.data_queue.put({
                     'gid': game_id,
@@ -154,13 +223,24 @@ class SelfPlayWorker(Process):
                     'worker': self.worker_id,
                     'timestamp': time.time()
                 })
-                
+
                 # 进度回调
                 if self.progress_cb:
                     self.progress_cb(self.worker_id, game_data, score)
                 game_id += 1
-            except Exception :
-                # 进程内异常不崩溃
+                consecutive_failures = 0
+            except Exception as e:
+                # 进程内异常不立即崩溃，但**连续失败计数**（A3）
+                consecutive_failures += 1
+                last_error = traceback.format_exc()
+                if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                    print(f"[async] worker {self.worker_id} 连续 "
+                          f"{consecutive_failures} 局失败，回传错误并退出：\n"
+                          f"{last_error}", flush=True)
+                    self.data_queue.put({'gid': self.worker_id,
+                                         'worker': self.worker_id,
+                                         'error': last_error})
+                    return
                 time.sleep(0.1)
     
     def _play_one_game(self, ai, n_actions, max_moves):

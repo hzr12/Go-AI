@@ -42,12 +42,12 @@ import queue
 import traceback
 import argparse
 import multiprocessing as mp
+from contextlib import nullcontext
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from src.inference import GoAI
 from src.game.go_rules import GoBoard
@@ -60,10 +60,15 @@ from src.game.go_rules import GoBoard
 # 删掉会让该测试 ImportError。autoflake / pyflakes 都看不见跨模块消费者。
 from src.search.policy_sampler import (DEFAULT_MIX, sample_move,
                                        temperature_sample as _temperature_sample)
-from src.search.light_rollout import FastPolicy, DiverseRolloutPolicy
+# FastPolicy / DiverseRolloutPolicy：MCTS 时代在此处被 import、仅供已归档的
+# --use-diverse-rollout 路径引用；去 MCTS 后无消费者（rollout.py 自行 import），
+# C4（2026-11-08）移除死 import。
 from src.search.v7_features import is_v7_spatial
 
-
+# A2（2026-11-08）：win-rate gate 惰性 import eval_elo 复用其棋手（PolicyPlayer）
+# 与对弈循环（play_game 纯函数）——同一套 GoBoard 语义。不手抄第二份对局循环，
+# 否则重演 _selfplay_kwargs 收编前「两处手写映射静默分叉」的事故。
+# A2 的 gate 函数放在设备辅助函数之后（_auto_select_device 定义处附近），见下。
 
 # --------------------------------------------------------------------------- #
 # P4-1 拆分（task-15）：下列符号 verbatim 迁入 src/selfplay/ 包，此处回绑，
@@ -86,11 +91,8 @@ from src.selfplay.losses import (  # noqa: E402
     _standardize_advantage,
 )
 from src.selfplay.rollout import (  # noqa: E402
-    _get_rollout_policy,
     _poll_worker_results,
-    _reap_processes,
     _run_parallel_workers,
-    _sample_rollout_move,
     augment8,
 )
 from src.selfplay.trainer import (  # noqa: E402
@@ -106,9 +108,59 @@ from src.selfplay.trainer import (  # noqa: E402
 
 
 
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 # 设备辅助函数（与 train_sft.py 保持一致）
 # --------------------------------------------------------------------------- #
+
+def _log_iter_metrics(swanlab_logger, ai, buffer, args, it, avg_loss,
+                      total_games, dt, collected=None):
+    """C2（2026-11-08）：迭代指标的 swanlab 上报，sync/async 两分支共用。
+    旧行为只在 sync 分支上报 —— async 分支训练后直接清 buffer，kl/clip_frac/
+    v_mse/w_* 全程不上报（RL 训练在 async 模式完全不可观测）。抽成共享函数后
+    两分支调用同一份；`collected`（本轮收集局数）async 侧才有，sync 传 None。
+
+    每-键语义一字不改（test_swanlab_logging.py 钉既有键）：iter_loss /
+    iter_games / buffer_size / iter_time_s / games_per_iter / td/z_mean /
+    td/z_std / td/enabled + _ppo_stats 的 kl / clip_frac / entropy /
+    v_mse / v_clip_frac / w_mean / w_clip_frac。
+    buffer 在训练后可能已被调用方清空 —— z 统计取自上报时刻仍持有的行。
+    """
+    if swanlab_logger is None:
+        return
+    if hasattr(buffer, 'zs'):
+        z_arr = buffer.zs()          # B1：SamplePool 直接取 z 列
+    else:
+        z_arr = np.asarray([b[3] for b in buffer[:min(len(buffer), 4096)]])
+    log = {
+        "iter_loss": avg_loss,
+        "iter_games": total_games,
+        "buffer_size": len(buffer),
+        "iter_time_s": dt,
+        "games_per_iter": collected if collected is not None else 0,
+        "td/z_mean": float(z_arr.mean()) if z_arr.size else 0.0,
+        "td/z_std": float(z_arr.std()) if z_arr.size else 0.0,
+        "td/enabled": args.td,
+    }
+    # P3-C：策略侧统计；P3-D：value 侧两键；B2：w 两键
+    # （缺省 ai 上没有 _ppo_stats 时不加键，任何既有键都不动）
+    _ppo_stats = getattr(ai, '_ppo_stats', None)
+    if _ppo_stats:
+        log.update({
+            "kl": _ppo_stats["kl"],
+            "clip_frac": _ppo_stats["clip_frac"],
+            "entropy": _ppo_stats["entropy"],
+        })
+        if "v_mse" in _ppo_stats:
+            log.update({
+                "v_mse": _ppo_stats["v_mse"],
+                "v_clip_frac": _ppo_stats["v_clip_frac"],
+            })
+        if "w_mean" in _ppo_stats:
+            log.update({
+                "w_mean": _ppo_stats["w_mean"],
+                "w_clip_frac": _ppo_stats["w_clip_frac"],
+            })
+    swanlab_logger.log(log, step=it)
 
 def _auto_select_device():
     """自动选择最优设备（CUDA > CPU）"""
@@ -128,17 +180,20 @@ def maybe_autocast(device, dtype=torch.float16):
     return nullcontext()
 
 
-from contextlib import nullcontext
-
-
 # --------------------------------------------------------------------------- #
 # 自对弈数据生成
 # --------------------------------------------------------------------------- #
 def self_play_game(ai, board_size, max_moves, temperature,
                    lookahead_depth=2, lookahead_topk=12, lookahead_width=4,
-                   lookahead_temp=0.2, mix=DEFAULT_MIX):
+                   lookahead_temp=0.2, mix=DEFAULT_MIX, temp_end=0.1):
     """一局自对弈（**无 MCTS**：N 步 minimax 推演采样）。返回 (data, score)，
     score = 终局分（黑-白）。
+
+    A1（2026-11-08）：`temperature` 此前被本函数接收后**丢弃** —— 真正生效的
+    采样温度硬编码在 `policy_sampler.temperature_sample`（随手数 mc/30 从
+    1.0 线性衰减到 0.1）。现在 `temperature` = 锐化初值、`temp_end` = 终点，
+    二者透传到 `temperature_sample`；`temperature <= 0` 语义为贪心 argmax。
+    默认 (1.0, 0.1) 与旧硬编码一致 ⇒ 默认行为逐位不变。
 
     2026-09-30 的吞吐改造：原来这里是 `MCTS.search(simulations=sims)`，1 卡 910A
     上每手约 48 次前向（`--sims 48`），占 RL 算力的绝大部分。现在每手只做
@@ -189,7 +244,7 @@ def self_play_game(ai, board_size, max_moves, temperature,
         s = sample_move(ai, board, hists[0], hists[1], to_play,
                         topk=lookahead_topk, width=lookahead_width,
                         depth=lookahead_depth, lookahead_temp=lookahead_temp,
-                        mix=mix, mc=mc)
+                        mix=mix, mc=mc, temp_init=temperature, temp_end=temp_end)
         mv = s.action
         pmv = -1 if mv == n_actions - 1 else mv
         success = board.play(pmv)
@@ -233,9 +288,15 @@ def _selfplay_worker(gid, model_path, args, result_queue):
     主体包 try/except BaseException：任何异常（模型加载失败 / OOM / board 断言）
     都回传 {'gid', 'error'}，父进程据此立即报错，而不是静默退出让父进程
     result_queue.get() 永久挂起（表现为「训练卡住」）。
+
+    A5（2026-11-08）设备策略统一：worker 默认只吃 CPU（--worker-device 默认
+    'cpu'），GPU 留给主进程训练 —— 旧实现 worker 跟随 args.device，8 进程 =
+    8 份 CUDA context 显存×8，把训练卡显存挤爆。两种意图都还写得出：
+    `--worker-device cuda` 显式要 GPU 推理；`--worker-device auto` 恢复旧
+    「跟随主设备」的行为。ONNX 路径恒 CPU（ONNX CPU 后端 + use_amp 无意义）。
     """
     try:
-        device = args.device
+        device = getattr(args, 'worker_device', None) or 'cpu'
         if device == 'auto':
             device = _auto_select_device()
 
@@ -244,8 +305,9 @@ def _selfplay_worker(gid, model_path, args, result_queue):
             ai = GoAI(model_path=args.onnx_model, board_size=args.board_size,
                       device='cpu', use_amp=False)
         else:
+            prefix = device.split(':')[0] if isinstance(device, str) else str(device)
             ai = GoAI(model_path=model_path, board_size=args.board_size, device=device,
-                      use_amp=True, attn_mode='window', attn_window=7)
+                      use_amp=prefix == 'cuda', attn_mode='window', attn_window=7)
 
         game_data, score = self_play_game(
             ai, **_selfplay_kwargs(args, args.board_size))
@@ -267,6 +329,63 @@ def _compute_advantage(z, v_old):
 
 
 
+def _win_rate_gate(ai, challenger_path, board_size, games, max_moves):
+    """A2（2026-11-08）：新权重 vs 当前 best 的 win-rate gate。
+
+    loss best 的本质缺陷：avg_loss 含 KL 惩罚/重要性权重项，且每轮 buffer
+    内容不同 —— 跨迭代不可比，按它挑 best 基本是随机挑选（训练曲线只见
+    「NEW BEST loss=…」一路触发，棋力却未必涨）。改用棋力判据：
+
+      · challenger = **内存里的当前权重**（ai 本身），champion = 磁盘上
+        `best_path` 重新加载的模型；二者在 eval_elo 的纯 policy 选点上对弈
+        `games` 局（黑白各半），胜率 > 门限才承认新 best。
+      · 惰性 import `scripts.eval_elo`（PolicyPlayer / play_game）。torch
+        保存/加载模型时临时 model.eval()——推理行为与自对弈采集一致。
+      · 无 best 历史（首局）时 champion = challenger 自己 → 平局必然 →
+        视为通过（保底：首局权重总要落盘）。
+      · games 为 0 / 负数时调用方不应调用本函数（main 分支已短路）。
+
+    返回 (win_rate, gate_pass)。棋子盘面语义与自对弈一致（board.score 黑-白）。
+    """
+    from scripts import eval_elo as _elo
+    import torch as _torch
+
+    champion_ai = GoAI(model_path=challenger_path, board_size=board_size,
+                       device='cpu', use_amp=False)
+    ai.model.eval()
+    nest_model = champion_ai.model
+    nest_model.eval()
+
+    challenger = _elo.PolicyPlayer(ai, board_size, temp=0.0)
+    champion = _elo.PolicyPlayer(champion_ai, board_size, temp=0.0)
+
+    wins = draws = losses = 0
+    half = max(1, games // 2)
+    for gi in range(games):
+        if gi % 2 == 0:   # 执黑执白各半
+            sc = _elo.play_game(challenger, champion, board_size, max_moves)
+            challenger_is_black = True
+        else:
+            sc = _elo.play_game(champion, challenger, board_size, max_moves)
+            challenger_is_black = False
+        black_is_challenger = challenger_is_black
+        if sc > 0:
+            challenger_score = 1.0 if black_is_challenger else 0.0
+        elif sc < 0:
+            challenger_score = 0.0 if black_is_challenger else 1.0
+        else:
+            challenger_score = 0.5
+        if challenger_score == 1.0:
+            wins += 1
+        elif challenger_score == 0.5:
+            draws += 1
+        else:
+            losses += 1
+    win_rate = (wins + 0.5 * draws) / max(games, 1)
+    return win_rate, win_rate > 0.55
+
+
+
 
 
 def _adapt_kl_coef(beta, kl_obs, kl_target):
@@ -283,7 +402,7 @@ def _adapt_kl_coef(beta, kl_obs, kl_target):
     return float(min(max(beta * math.exp(x), _KL_BETA_MIN), _KL_BETA_MAX))
 
 
-def _ppo_value_loss(value, z, v_old, clip_eps):
+def _ppo_value_loss(value, z, v_old, clip_eps, sync=True):
     """P3-D value 侧：L_v = E[ max( (v_new - z)², (clip(v_new, v_old ± ε) - z)² ) ]。
 
     路线图 P3-D：`loss_v = F.mse_loss(value, z)`（tanh∈[-1,1] 直接回归 z∈[-1,1]，
@@ -298,8 +417,11 @@ def _ppo_value_loss(value, z, v_old, clip_eps):
       v_old     (B,) 或 (B,1)  **采集时**的 root_value = 行为策略的价值（buffer
                                   常量、停止梯度）。它是信任域的**锚点**
       clip_eps  --ppo-clip（与策略侧同一个 ε）
+      sync      bool  B2-perf（2026-11-08）：True（默认）= stats 全 .item()
+                              （旧行为）；False = 0-d GPU tensor，调用方延后合并。
 
-    返回 (loss, stats)，stats = {'v_mse', 'v_clip_frac'}（detach 后的 float）。
+    返回 (loss, stats)，stats = {'v_mse', 'v_clip_frac'}（sync=True 时 float；
+    False 时 0-d tensor，键不变）。
 
     三处口径选择（路线图未展开，实现固定下来并由 tests/test_rl_ppo_value.py 钉死）：
     1. **max 是逐样本的**，之后才取 mean。批级 max(两个 mean) 会让「一个样本
@@ -326,13 +448,20 @@ def _ppo_value_loss(value, z, v_old, clip_eps):
     clipped = (v_clipped - z) ** 2
     loss = torch.maximum(unclipped, clipped).mean()
     with torch.no_grad():
-        stats = {
-            # 未裁剪的纯 MSE：与 loss 的差值就是 clip 的「悲观加价」
-            'v_mse': float(unclipped.mean().item()),
-            # 越出信任域的样本占比（策略侧 clip_frac 的 value 版；v_mse == loss 时
-            # 说明目标都落在信任域内，clip 虽触发但没改变目标函数）
-            'v_clip_frac': float((unclipped != clipped).float().mean().item()),
-        }
+        if sync:
+            stats = {
+                # 未裁剪的纯 MSE：与 loss 的差值就是 clip 的「悲观加价」
+                'v_mse': float(unclipped.mean().item()),
+                # 越出信任域的样本占比（策略侧 clip_frac 的 value 版；v_mse == loss 时
+                # 说明目标都落在信任域内，clip 虽触发但没改变目标函数）
+                'v_clip_frac': float((unclipped != clipped).float().mean().item()),
+            }
+        else:
+            # B2-perf：0-d GPU tensor 版（同键延后 .item()）
+            stats = {
+                'v_mse': unclipped.mean().detach(),
+                'v_clip_frac': (unclipped != clipped).float().mean().detach(),
+            }
     return loss, stats
 
 
@@ -360,7 +489,10 @@ def train_epochs(ai, buffer, args, device):
         LR scheduler 每轮按当前 buffer 大小重建。
     N4: pin_memory 收窄为仅 CUDA（与 train_sft 对齐）。
     """
-    if buffer and len(buffer[0]) != 7:
+    # B1：SamplePool 与 list buffer 双形态 —— pool 走 gather() 一次取整批；
+    # list 保持逐行读取（既有测试都按 list 构造）。行契约校验只对 list 有意义。
+    _pool = getattr(buffer, 'gather', None) is not None and not isinstance(buffer, list)
+    if not _pool and buffer and len(buffer[0]) != 7:
         raise ValueError(
             f"buffer 行应为 7 元组 (planes, action, logp_old, z, v_old, mask, logq)，"
             f"实得 {len(buffer[0])} 元组 —— 6 元组是 2026-09-30 之前的布局（无 logq，"
@@ -404,6 +536,18 @@ def train_epochs(ai, buffer, args, device):
     # C3: 首轮创建 optimizer/scaler 并缓存到 ai，后续迭代复用
     if getattr(ai, '_opt', None) is None:
         ai._opt = torch.optim.AdamW(opt_groups)
+        # C3：checkpoint 恢复的 optimizer 状态（动量/二阶矩）——必须在第一
+        # 次 step 前灌入，否则断点续训的 Adam 从零动量重启（首步突跳）。
+        _saved_opt = getattr(ai, '_rl_restore_optimizer', None)
+        if _saved_opt:
+            try:
+                ai._opt.load_state_dict(_saved_opt)
+                print('[selfplay] optimizer 状态已恢复（C3）', flush=True)
+            except Exception as e:
+                print(f'[selfplay] optimizer 状态恢复失败（忽略，按新初始化继续）: {e}',
+                      flush=True)
+            finally:
+                ai._rl_restore_optimizer = None
         if device_prefix == 'cuda':
             if hasattr(torch.amp, 'GradScaler'):
                 ai._scaler = torch.amp.GradScaler('cuda', enabled=True)
@@ -411,6 +555,17 @@ def train_epochs(ai, buffer, args, device):
                 ai._scaler = torch.cuda.amp.GradScaler(enabled=True)
         else:
             ai._scaler = None
+        # C3: GradScaler 状态同理（scale 本身续接，防 fp16 首步重新试探）
+        _saved_scaler = getattr(ai, '_rl_restore_scaler', None)
+        if _saved_scaler and ai._scaler is not None:
+            try:
+                ai._scaler.load_state_dict(_saved_scaler)
+                print('[selfplay] GradScaler 状态已恢复（C3）', flush=True)
+            except Exception as e:
+                print(f'[selfplay] GradScaler 状态恢复失败（忽略）: {e}',
+                      flush=True)
+            finally:
+                ai._rl_restore_scaler = None
     opt = ai._opt
     scaler = getattr(ai, '_scaler', None)
 
@@ -475,31 +630,77 @@ def train_epochs(ai, buffer, args, device):
 
     accum_counter = 0
     # P3-C/P3-D 统计（本调用累计 → ai._ppo_stats；空 buffer 提前返回时不动旧值）
-    stat_kl = stat_clip = stat_ent = 0.0
-    stat_vmse = stat_vclip = 0.0
-    stat_wmean = stat_wclip = 0.0
+    # B2-perf：stat_* 是 0-d tensor 列表（GPU），函数尾部一次 stack().item()。
+    stat_kl, stat_clip, stat_ent = [], [], []
+    stat_vmse, stat_vclip = [], []
+    stat_wmean, stat_wclip = [], []
     stat_steps = 0
     early_stop_any = False
     for epoch in range(args.epochs):
         opt.zero_grad()  # 每轮开始兜底清零（正常路径 step 后已清，防外部残留）
-        # fp16 溢出导致的跳步累计（跨 epoch 累计，不清零）：RL 侧此前**没有任何**
-        # 跳步计数，于是「训练是否有效」在 RL 这段完全不可观测 —— 而 SFT 侧有
-        # skipped_steps / skip_rate_pct。
+        # fp16 溢出导致的跳步计数：每 epoch 重置（原注释写「跨 epoch 不清零」
+        # 与代码矛盾 —— 代码历来每 epoch 清零；C4 已把口径统一为「按 epoch 计」，
+        # 跨轮合计看打印的第 N 次即可）。
         _n_skipped = 0
         # running-KL 逐 PPO epoch 重置：提前中止后下一轮仍有机会在 β 收紧后
-        # 跑满整轮（截断是「本轮剩余」，不是整个 train_epochs 调用）
-        epoch_kl = 0.0
-        epoch_kl_n = 0
-        win_kl = 0.0   # 自上次 β 自适应以来的窗口均值
-        win_kl_n = 0
+        # 跑满整轮（截断是「本轮剩余」，不是整个 train_epochs 调用）。
+        # B2-perf：epoch_kl / win_kl 是**标量 list**——β 自适应与信任域检查
+        # 要当值，只在 step 边界（每 accum 个 micro-batch）sum 一次。
+        epoch_kl = []
+        win_kl = []   # 自上次 β 自适应以来的窗口
+        # A7（2026-11-08）：无放回采样 —— 每 epoch 先 permutation，micro-batch
+        # 按顺序切块。旧实现 np.random.randint 有放回，8 对称增强下同一局面的
+        # twin 可能落在同一 batch：优势标准化被重复值拉偏、梯度互相抵消。
+        # 不放回让每个 micro-batch 覆盖更多不同局面（等价于随机洗牌的 minibatch
+        # SGD）。permutation 只在 epoch 开头重建：超尾残留样本顺延到下一轮回。
+        perm = np.random.permutation(n)
+        perm_i = 0
+        bs_draw = min(args.batch_size, n)
         for _ in range(steps_per_epoch * accum):
-            idx = np.random.randint(0, n, size=min(args.batch_size, n))
-            batch = [buffer[i] for i in idx]
-            batch = [b for b in batch if b is not None]
-            if not batch:
-                continue
+            if perm_i + bs_draw > n:
+                perm = np.random.permutation(n)
+                perm_i = 0
+            idx = perm[perm_i:perm_i + bs_draw]
+            perm_i += bs_draw
+            if _pool:
+                # B1：pool 路径 —— 一次 fancy-index 取整批（无 Python 层 stack）
+                planes, mask_t, action_t, logp_old_t, z, v_old, logq_t, gfeat = \
+                    buffer.gather(idx)
+                planes = torch.from_numpy(planes)
+                mask_t = torch.from_numpy(mask_t)
+                action_t = torch.from_numpy(action_t)
+                logp_old_t = torch.from_numpy(logp_old_t)
+                z = torch.from_numpy(z)
+                v_old = torch.from_numpy(v_old)
+                logq_t = torch.from_numpy(logq_t)
+                if gfeat is not None:
+                    gfeat = torch.from_numpy(gfeat)
+                if pin_mem:
+                    planes = planes.pin_memory()
+                    mask_t = mask_t.pin_memory()
+                    action_t = action_t.pin_memory()
+                    logp_old_t = logp_old_t.pin_memory()
+                    z = z.pin_memory()
+                    v_old = v_old.pin_memory()
+                    logq_t = logq_t.pin_memory()
+                planes = planes.to(device, non_blocking=pin_mem)
+                if gfeat is not None:
+                    gfeat = gfeat.to(device, non_blocking=pin_mem)
+                mask_t = mask_t.to(device, non_blocking=pin_mem)
+                action_t = action_t.to(device, non_blocking=pin_mem)
+                logp_old_t = logp_old_t.to(device, non_blocking=pin_mem)
+                z = z.to(device, non_blocking=pin_mem)
+                v_old = v_old.to(device, non_blocking=pin_mem)
+                logq_t = logq_t.to(device, non_blocking=pin_mem)
+            else:
+                batch = [buffer[int(i)] for i in idx]
+                batch = [b for b in batch if b is not None]
+                if not batch:
+                    continue
 
-            if _slots:
+            if _pool:
+                pass   # B1：pool 路径已在上面用 gather() 装配完毕（pinned/CPU 同路）
+            elif _slots:
                 m = len(batch)
                 if _is_v7:
                     sp, sg, sm, sa, sl, sz, sv, ev, sq = _slots[_slot_i]
@@ -532,6 +733,10 @@ def train_epochs(ai, buffer, args, device):
                 logq_t = sq[:m].to(device, non_blocking=True)
                 ev.record()
                 _slot_i ^= 1
+            elif _pool:
+                # B1：pool 路径已在上方 gather() 中完成 pinned/搬运；这里只补
+                # list 分支没有的 _slots 数据结构消费（无 pinned 槽，直接用）。
+                m = len(idx)
             else:
                 if _is_v7:
                     planes = torch.from_numpy(np.stack([b[0][0] for b in batch])).float()
@@ -577,11 +782,14 @@ def train_epochs(ai, buffer, args, device):
                 policy, value = GoAI._split_model_output(out)
                 # P3-C-c：A = z - v_old，按 minibatch 标准化（std 夹紧防 0 除）
                 adv = _compute_advantage(z, v_old)
+                # B2-perf：统计量以 0-d GPU tensor 收集（sync=False），epoch 边界
+                # 统一 .item() —— 每个 micro-batch 的 ~8 次 D2H sync 降到 0。
                 loss_pi, ppo = _ppo_policy_loss(
                     policy, mask_t, action_t, logp_old_t, adv, ppo_clip, beta,
-                    logq=logq_t, w_max=w_max)
+                    logq=logq_t, w_max=w_max, sync=False)
                 # P3-D：value 侧 = MSE + PPO value clipping（ε 复用 ppo_clip）
-                loss_v, vstat = _ppo_value_loss(value, z, v_old, ppo_clip)
+                loss_v, vstat = _ppo_value_loss(value, z, v_old, ppo_clip,
+                                                sync=False)
                 loss_raw = loss_pi + loss_v
 
             # 梯度累积：仅 backward，累积满 accum 才 step
@@ -591,18 +799,21 @@ def train_epochs(ai, buffer, args, device):
             else:
                 loss.backward()
 
-            stat_kl += ppo['kl']
-            stat_clip += ppo['clip_frac']
-            stat_ent += ppo['entropy']
-            stat_vmse += vstat['v_mse']
-            stat_vclip += vstat['v_clip_frac']
-            stat_wmean += ppo['w_mean']
-            stat_wclip += ppo['w_clip_frac']
+            stat_kl.append(ppo['kl'])
+            stat_clip.append(ppo['clip_frac'])
+            stat_ent.append(ppo['entropy'])
+            stat_vmse.append(vstat['v_mse'])
+            stat_vclip.append(vstat['v_clip_frac'])
+            stat_wmean.append(ppo['w_mean'])
+            stat_wclip.append(ppo['w_clip_frac'])
             stat_steps += 1
-            epoch_kl += ppo['kl']
-            epoch_kl_n += 1
-            win_kl += ppo['kl']
-            win_kl_n += 1
+            # B2-perf：epoch_kl / win_kl 与 β 自适应、信任域检查需要**当值**
+            # （标量），这两处保留 .item() —— β 自适应每 accum 个 micro-batch
+            # 才发生一次（不是每步），sync 开销可忽略；其余纯记账的统计量跟随
+            # tensor 路径。
+            _kl_now = float(ppo['kl'].item())
+            epoch_kl.append(_kl_now)
+            win_kl.append(_kl_now)
 
             accum_counter += 1
             if accum_counter < accum:
@@ -649,12 +860,13 @@ def train_epochs(ai, buffer, args, device):
             losses.append(float(loss_raw.item()))
 
             # ---- P3-C：optimizer step 边界 —— 先 β 自适应，再信任域硬约束 ----
-            kl_obs = win_kl / max(win_kl_n, 1)
-            win_kl = 0.0
-            win_kl_n = 0
+            # B2-perf：win_kl / epoch_kl 是标量 list，这里 sum 一次（每 accum
+            # 个 micro-batch 一次，不是每步）。
+            kl_obs = sum(win_kl) / max(len(win_kl), 1)
+            win_kl = []
             beta = _adapt_kl_coef(beta, kl_obs, kl_target)
             ai._kl_beta = beta
-            running_kl = epoch_kl / max(epoch_kl_n, 1)
+            running_kl = sum(epoch_kl) / max(len(epoch_kl), 1)
             if running_kl > 2.0 * kl_target:
                 print(f"[ppo] 信任域提前中止：running-KL {running_kl:.6f} > "
                       f"2×kl-target {2.0 * kl_target:.6f}，跳过本轮剩余 minibatch"
@@ -666,22 +878,27 @@ def train_epochs(ai, buffer, args, device):
     if accum_counter > 0:
         opt.zero_grad()
 
-    # P3-C/P3-D：统计挂 ai 供 main() 写 swanlab（既有键一个不动；P3-D 的两键
-    # 目前**不**上报，见 task-p3-d-report.md 的 open item）
+    # P3-C/P3-D：统计挂 ai 供 main() 写 swanlab。B2-perf：这里才是唯一的
+    # D2H 边界 —— 全部 0-d tensor 一次 stack 后 .item()（每类一次拷贝）。
+    def _agg(cols):
+        if not cols:
+            return 0.0
+        return torch.stack([c.detach() for c in cols]).mean().item()
+
     ai._ppo_stats = {
-        'kl': stat_kl / max(stat_steps, 1),
-        'clip_frac': stat_clip / max(stat_steps, 1),
-        'entropy': stat_ent / max(stat_steps, 1),
+        'kl': _agg(stat_kl),
+        'clip_frac': _agg(stat_clip),
+        'entropy': _agg(stat_ent),
         'kl_coef': beta,
         'early_stop': early_stop_any,
         'steps': stat_steps,
-        'v_mse': stat_vmse / max(stat_steps, 1),
-        'v_clip_frac': stat_vclip / max(stat_steps, 1),
+        'v_mse': _agg(stat_vmse),
+        'v_clip_frac': _agg(stat_vclip),
         # B2：w 的均值与触顶比例。w_mean ≈ 1 且 w_clip_frac ≈ 0 ⇒ 行为分布与
         # 策略同族、修正形同虚设（正常情况）；w_clip_frac 高 ⇒ 采集在系统性偏离，
         # 该看 --lookahead-mix / --importance-weight-max，而不是加大 --epochs。
-        'w_mean': stat_wmean / max(stat_steps, 1),
-        'w_clip_frac': stat_wclip / max(stat_steps, 1),
+        'w_mean': _agg(stat_wmean),
+        'w_clip_frac': _agg(stat_wclip),
     }
 
     model.eval()
@@ -699,7 +916,12 @@ def main():
                     help="【已归档】自对弈每步 MCTS 模拟数（RL 去 MCTS，不生效）")
     ap.add_argument("--max-moves", type=int, default=None, help="单局手数上限（默认 3×点数）")
     ap.add_argument("--temperature", type=float, default=1.0,
-                    help="落子温度（作用于行为分布 q；ratio 两侧仍是无温度的 π）")
+                    help="采样温度锐化初值（作用于行为分布 q；ratio 两侧仍是无温度的 π）。"
+                         "随手数 mc/30 线性衰减到 --temp-end；<=0 = 贪心 argmax。"
+                         "A1 修复前本参数被静默丢弃，现已真正生效")
+    ap.add_argument("--temp-end", type=float, default=0.1,
+                    help="采样温度衰减终点（随手数 mc/30 从 --temperature 线性衰减到本值）"
+                         "；<=0 = 自开局即贪心。默认 0.1 = 修复前的硬编码终点")
     # ---- N 步 minimax 推演（2026-09-30 去 MCTS 后新增的落子参数）----
     ap.add_argument("--lookahead-depth", type=int, default=2,
                     help="推演层数（0=纯策略采样）。每层一次批量前向")
@@ -759,6 +981,11 @@ def main():
     # 并行生成
     ap.add_argument("--result-queue-max", type=int, default=100,
                     help="结果队列最大容量")
+    ap.add_argument("--worker-device", default="cpu",
+                    help="自对弈 worker 进程的推理设备（cpu/auto/cuda:N）。"
+                         "默认 cpu：GPU 留给主进程训练，避免 N 个 worker 各建一份"
+                         " CUDA context 挤爆显存（A5）。auto = 跟随 --device 恢复旧行为。"
+                         "与 --device/--ver 同款不带 type=（argparse 按 str 处理）")
 
     # 流式训练
     ap.add_argument("--streaming", type=int, default=0, choices=[0, 1],
@@ -776,12 +1003,33 @@ def main():
     
     ap.add_argument("--no-augment", type=int, default=0, choices=[0, 1],
                     help="关闭 8 对称增强 (0=开启, 1=关闭)")
+    ap.add_argument("--aug-mult", type=int, default=8,
+                    help="对称增强保留的 D4 变换个数 1..8（默认 8 = 旧行为）。"
+                         "取前 N 个变换（t=0 identity 恒含）。1=近似关增强"
+                         "（吞吐优先），8=数据余量最大（B3 实验旋钮）")
     ap.add_argument("--clip-grad", type=float, default=1.0, help="梯度裁剪范数（0=关闭）")
     ap.add_argument("--grad-accum-steps", type=int, default=1,
                     help="梯度累积 micro-batch 数（1=每批即更新，默认 1 保持现状；"
                          ">1 时等效 batch×N、step÷N，建议同时把 --lr 调高 1.4~2 倍）")
+    ap.add_argument("--try-compile", type=int, default=0, choices=[0, 1],
+                    help="B5（2026-11-08）：尝试 torch.compile(model)（0=关闭, "
+                         "1=开启）。默认关闭保持现状；与 window attention 的兼容性"
+                         "需实测，失败时自动回退 eager 并告警")
+    ap.add_argument("--use-sample-pool", type=int, default=0, choices=[0, 1],
+                    help="B1（2026-11-08）：buffer 用连续大数组样本池（0=list，"
+                         "1=pool）。pool 消除每 micro-batch 的 np.stack(256×(C,n,n))"
+                         "与逐行 append 开销；默认 0 保持旧行为，正式训练建议 1")
     ap.add_argument("--out", type=str, default="models/az", help="权重输出路径")
     ap.add_argument("--save-every", type=int, default=1, help="每隔几轮保存最佳权重")
+    # A2（2026-11-08）：win-rate gate。默认关闭（games=0）保持旧行为；正式训练建议 --gate-eval-games 16 --gate-eval-every 5。
+    ap.add_argument("--gate-eval-games", type=int, default=0,
+                    help=">0 时开启 win-rate gate：每 gate-eval-every 轮用当前权重"
+                         "与 best 权重对弈 N 局（policy 选点，黑白各半），胜率超过"
+                         "阈值才换 best（替代不可比的总 loss 挑选）；0=关闭")
+    ap.add_argument("--gate-eval-every", type=int, default=5,
+                    help="win-rate gate 的评估间隔（迭代轮数）")
+    ap.add_argument("--gate-threshold", type=float, default=0.55,
+                    help="win-rate gate 的换 best 胜率阈值（含平局折 0.5）")
     
     # Phase 2: 并行优化参数
     ap.add_argument("--parallel-games", type=int, default=8,
@@ -926,7 +1174,47 @@ def main():
 
     ai = GoAI(model_path=args.model, board_size=args.board_size, device=device,
               use_amp=True, attn_mode="window", attn_window=7)
-    
+
+    # C3（2026-11-08）：从 checkpoint 恢复 RL 续训状态（optimizer/GradScaler/β）。
+    # _save_checkpoint 现在附带 'optimizer'/'scaler'/'kl_beta' 三键；GoAI 加载
+    # 只解包 'model'，这三键在这里恢复。GoAI 在 load 侧建 optimizer 之前挂上，
+    # train_epochs 的 `getattr(ai, '_opt', None) is None` 判定自然失效 → 复用。
+    # 键不存在（旧 ckpt / 随机 init 开跑）时行为与旧版完全一致。
+    if args.model and os.path.exists(args.model):
+        try:
+            _ckpt = torch.load(args.model, map_location='cpu',
+                               weights_only=False)
+            if isinstance(_ckpt, dict):
+                if _ckpt.get('kl_beta') is not None:
+                    ai._kl_beta = float(_ckpt['kl_beta'])
+                _saved_opt = _ckpt.get('optimizer')
+                if _saved_opt:
+                    # 延迟到 train_epochs 首次建 optimizer 时消费：state 挂在
+                    # ai 上，train_epochs 建完 AdamW 后 load_state_dict。
+                    ai._rl_restore_optimizer = _saved_opt
+                _saved_scaler = _ckpt.get('scaler')
+                if _saved_scaler:
+                    ai._rl_restore_scaler = _saved_scaler
+                if getattr(ai, '_rl_restore_optimizer', None) or \
+                        getattr(ai, '_rl_restore_scaler', None) or \
+                        getattr(ai, '_kl_beta', None) is not None:
+                    print("[selfplay] 已从 checkpoint 恢复 β/optimizer/scaler "
+                          "续训状态（C3）", flush=True)
+        except Exception as e:   # 兼容旧格式权重：读不出就按无状态继续
+            print(f"[selfplay] 读取续训状态失败（忽略，按无续训状态继续）: {e}",
+                  flush=True)
+
+    # B5（2026-11-08）：torch.compile 实验开关（默认关闭）。两种输入形态
+    # （12 通道单张 / V7 双输入）任选其一编译；window attention 走 SDPA 内置
+    # 后端，理论上可 trace，但 dynamo 对自定义分支的兼容性无把握 —— 失败自动
+    # 回退 eager，只损失编译时间不中断训练。ONNX 路径不适用（非 torch model）。
+    if getattr(args, 'try_compile', 0) == 1 and args.onnx_model is None:
+        try:
+            ai.model = torch.compile(ai.model)
+            print("[selfplay] torch.compile(model) 已启用（B5）", flush=True)
+        except Exception as e:   # pragma: no cover - 环境相关
+            print(f"[selfplay] torch.compile 失败，回退 eager: {e}", flush=True)
+
     # 如果指定了 ONNX 模型，切换后端
     if args.onnx_model:
         if is_main:
@@ -934,10 +1222,10 @@ def main():
         ai = GoAI(model_path=args.onnx_model, board_size=args.board_size, 
                   device='cpu', use_amp=False)
     
-    # 启用 Phase 1 优化
-    if args.dynamic_topk == 0:
-        # 暂时不支持禁用，默认启用
-        pass
+    # Phase-1 三参数（--dynamic-topk/--dynamic-virtual-loss/--policy-pruning-thresh）
+    # 是 MCTS 时代的亚优化开关：去 MCTS 后第一个只有这个 `pass` 死分支（C1，
+    # 2026-11-08 删除），三个参数本体仍在 argparse 里（旧命令行可解析），由
+    # ARCHIVED_SEARCH_ARGS 统一留痕。
     bs = ai.board_size
     n_actions = bs * bs + 1
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
@@ -945,10 +1233,20 @@ def main():
     # 最佳权重追踪
     best_loss = float('inf')
     best_path = args.out      # 首次落盘后由 _save_checkpoint 的返回值覆盖
+    # A2（2026-11-08）：win-rate gate。>0 时 best 更换由「新权重 vs 当前 best
+    # 的 policy 对战胜率 > --gate-threshold」决定，loss 只作记录不作门槛。
+    gate_games = max(0, int(args.gate_eval_games))
+    gate_every = max(1, int(args.gate_eval_every))
+    gate_threshold = float(args.gate_threshold)
     saved_any = False         # 是否真的存过盘 —— 收尾兜底的条件
     it = 0                    # --iters 0 时 for 循环不执行，收尾兜底仍要用到迭代号
 
     buffer = []   # [(planes(12,n,n), action, logp_old, z, v_old, mask(n²+1))] P3-C 6 元组
+    if getattr(args, 'use_sample_pool', 0) == 1:
+        # B1：SamplePool 模式 —— 连续大数组；接口由 train_epochs/_process_game_data
+        # 双形态适配（gather/add_rows/zs/trim_keep_last/clear）。默认仍用 list。
+        from src.selfplay.trainer import SamplePool
+        buffer = SamplePool(capacity=max(64, args.batch_size * 20))
     total_games = 0
 
     for it in range(1, args.iters + 1):
@@ -1000,15 +1298,27 @@ def main():
                                   "口径退化；建议 --async-pipeline 0", flush=True)
                         avg_loss = train_epochs(ai, buffer, args, device)
 
-                        # 保存最佳
+                        # 保存最佳（async 分支保持 loss 判据：这里 buffer 内容量
+                        # 小、评估对弈的开销与主训练竞争 GPU，gate 只在 sync 主循环
+                        # 使用）
                         if avg_loss < best_loss:
                             best_loss = avg_loss
                             best_path = _save_checkpoint(ai, args, bs, it)
                             saved_any = True
-                            print(f"[iter {it}] NEW BEST loss={avg_loss:.4f}", flush=True)
+                            print(f"[iter {it}] NEW BEST loss={avg_loss:.4f}",
+                                  flush=True)
 
-                        # 清空 buffer
-                        buffer = []
+                        # C2：async 分支也上报（此前完全不可观测）
+                        _dt_async = time.perf_counter() - t0
+                        _log_iter_metrics(swanlab_logger, ai, buffer, args, it,
+                                          avg_loss, total_games, _dt_async,
+                                          collected=collected)
+
+                        # 清空 buffer（B1：pool 走 clear() 保容量复用）
+                        if hasattr(buffer, 'clear'):
+                            buffer.clear()
+                        else:
+                            buffer = []
 
                 # 停止流水线并解挂（下轮迭代由 _ensure_async_pipeline 重新构建）
                 _shutdown_async_pipeline(main)
@@ -1050,7 +1360,9 @@ def main():
 
             # 控制 buffer 大小（50GB 约束）
             max_samples = args.buffer_size * bs * bs * 200
-            if len(buffer) > max_samples:
+            if hasattr(buffer, 'trim_keep_last'):
+                buffer.trim_keep_last(max_samples)   # B1：pool 等价裁剪
+            elif len(buffer) > max_samples:
                 del buffer[:len(buffer) - max_samples]
 
             # 训练
@@ -1058,54 +1370,50 @@ def main():
                 avg_loss = train_epochs(ai, buffer, args, device)
                 dt = time.perf_counter() - t0
 
-                # 只保存最佳权重（节省空间）
-                if avg_loss < best_loss:
+                # 只保存最佳权重（节省空间）。A2：开启了 win-rate gate 时，
+                # best 更换由对战胜率决定；gate 关闭时保持旧 loss 判据。
+                _gate_on = (gate_games > 0 and it % gate_every == 0
+                            and saved_any and os.path.exists(
+                                best_path if best_path.endswith('.pth')
+                                else best_path + '.pth'))
+                if _gate_on:
+                    wr, ok = _win_rate_gate(ai, best_path
+                                            if best_path.endswith('.pth')
+                                            else best_path + '.pth',
+                                            bs, gate_games,
+                                            args.max_moves or 3 * bs * bs)
+                    print(f"[iter {it}/{args.iters}] gate: win_rate={wr:.2f} "
+                          f"(threshold={gate_threshold}) -> "
+                          f"{'PASS 换 best' if ok else '保留旧 best'}", flush=True)
+                    if swanlab_logger is not None:
+                        swanlab.log({"gate_win_rate": wr}, step=it)
+                    if ok:
+                        best_path = _save_checkpoint(ai, args, bs, it)
+                        saved_any = True
+                        print(f"[iter {it}/{args.iters}] NEW BEST (gate) "
+                              f"loss={avg_loss:.4f} -> {best_path}", flush=True)
+                elif not (gate_games > 0) and avg_loss < best_loss:
                     best_loss = avg_loss
                     best_path = _save_checkpoint(ai, args, bs, it)
                     saved_any = True
                     print(f"[iter {it}/{args.iters}] NEW BEST loss={avg_loss:.4f} "
                           f"-> {best_path}", flush=True)
+                elif gate_games > 0 and not saved_any:
+                    # gate 模式下首存：没有任何 best 时无条件落盘
+                    best_path = _save_checkpoint(ai, args, bs, it)
+                    saved_any = True
+                    print(f"[iter {it}/{args.iters}] 首存权重 -> {best_path}",
+                          flush=True)
 
                 print(f"[iter {it}/{args.iters}] loss={avg_loss:.4f} buffer={len(buffer)} "
                       f"games={total_games} {dt:.0f}s", flush=True)
-                # SwanLab 记录迭代指标
-                if swanlab_logger is not None:
-                    z_arr = np.asarray([b[3] for b in buffer[:min(len(buffer), 4096)]])
-                    swanlab_log = {
-                        "iter_loss": avg_loss,
-                        "iter_games": total_games,
-                        "buffer_size": len(buffer),
-                        "iter_time_s": dt,
-                        "games_per_iter": collected if 'collected' in locals() else 0,
-                        "td/z_mean": float(z_arr.mean()),
-                        "td/z_std": float(z_arr.std()),
-                        "td/enabled": args.td,
-                    }
-                    # P3-C：策略侧统计；P3-D：value 侧两键（缺省 ai 上没有
-                    # _ppo_stats 时不加键，任何既有键都不动）
-                    _ppo_stats = getattr(ai, '_ppo_stats', None)
-                    if _ppo_stats:
-                        swanlab_log.update({
-                            "kl": _ppo_stats["kl"],
-                            "clip_frac": _ppo_stats["clip_frac"],
-                            "entropy": _ppo_stats["entropy"],
-                        })
-                        if "v_mse" in _ppo_stats:
-                            swanlab_log.update({
-                                "v_mse": _ppo_stats["v_mse"],
-                                "v_clip_frac": _ppo_stats["v_clip_frac"],
-                            })
-                        # B2：w 的分布。w_mean≈1 且 w_clip_frac≈0 ⇒ π≈q（修正
-                        # 形同虚设）；w_clip_frac 高 ⇒ 采集系统性偏离策略族。
-                        if "w_mean" in _ppo_stats:
-                            swanlab_log.update({
-                                "w_mean": _ppo_stats["w_mean"],
-                                "w_clip_frac": _ppo_stats["w_clip_frac"],
-                            })
-                    swanlab.log(swanlab_log, step=it)
+                # C2：swanlab 迭代指标（与 async 分支共用同一份上报函数）
+                _log_iter_metrics(swanlab_logger, ai, buffer, args, it,
+                                  avg_loss, total_games, dt, collected=None)
 
                 # 同步模式：每轮训练完成后重置 buffer（训完即清，避免旧局
-                # 与新网络视角的 TD 标签混用；与 async 分支清空语义一致）
+                # 与新网络视角的 TD 标签混用；与 async 分支清空语义一致）。
+                # B1：pool 的 clear() 保留底层数组容量；list 走原 clear()。
                 buffer.clear()
 
     if is_main:

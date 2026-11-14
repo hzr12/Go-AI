@@ -65,10 +65,14 @@ def _f821_via_pyflakes():
         out = subprocess.run(
             [sys.executable, '-m', 'flake8', *PROD_ROOTS,
              '--max-line-length=400', '--select=F821,F601,F632'],
-            cwd=ROOT, capture_output=True, text=True, timeout=300)
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+            # 仓库源码/告警里有 UTF-8 中文；Windows 默认 GBK locale 下
+            # flake8 的回显会把 reader 线程炸成 UnicodeDecodeError →
+            # out.stderr=None → 'in None' TypeError。显式按 UTF-8 解。
+            encoding='utf-8', errors='replace')
     except (OSError, subprocess.SubprocessError):
         return None
-    if 'No module named flake8' in out.stderr:
+    if out.stderr is None or 'No module named flake8' in out.stderr:
         return None
     rows = []
     for ln in out.stdout.splitlines():

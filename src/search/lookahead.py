@@ -155,7 +155,6 @@ def lookahead(ai, board, my_hist, op_hist, to_play, n_actions, n_channels,
         pol, val = ai.predict_batch(
             [(None, list(my_hist), list(op_hist), to_play, planes)])
     root_value = float(np.asarray(val).reshape(-1)[0])
-    root_value = float(np.asarray(val).reshape(-1)[0])
     p = np.asarray(pol).reshape(-1)
     masked = np.zeros(n)
     masked[legal] = p[legal]

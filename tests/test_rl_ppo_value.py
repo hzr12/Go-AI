@@ -392,15 +392,18 @@ def _flat_buffer(n=8, board=3, actions=5, seed=0, z=0.75, v_old=0.0):
 
 
 def _draw_idx(n, batch_size, seed):
-    """复现 train_epochs 的那一次有放回抽样（它用全局 np.random，无放回抽 minibatch）。
+    """复现 train_epochs 的那一次 minibatch 抽样（A7 起：np.random.permutation 无放回）。
 
+    n=batch_size 时一个 epoch 恰好一个 micro-batch = 整个 permutation 的顺序块。
     调用前必须**先** np.random.seed(seed)（seed 在 train_epochs 之前调用才复现得动，
     之后再 seed 已经晚了 —— 这正是第一次写这个测试时的失败原因）。
     """
     state = np.random.get_state()
     try:
         np.random.seed(seed)
-        return np.random.randint(0, n, size=min(batch_size, n))
+        bs = min(batch_size, n)
+        perm = np.random.permutation(n)
+        return perm[:bs]
     finally:
         np.random.set_state(state)
 
@@ -452,8 +455,8 @@ def test_value_loss_wires_buffer_columns_and_eps(monkeypatch):
     seen = []
     real = st._ppo_value_loss
 
-    def spy(value, z, v_old, clip_eps):
-        out = real(value, z, v_old, clip_eps)
+    def spy(value, z, v_old, clip_eps, **kw):   # sync= 由 B2-perf 传入
+        out = real(value, z, v_old, clip_eps, **kw)
         seen.append((value.detach().clone(), z.detach().clone(),
                      v_old.detach().clone(), float(clip_eps)))
         return out
@@ -564,5 +567,7 @@ def test_source_assertions_value_side():
         assert flag not in msrc, f'value 侧不得新增参数（{flag}）'
     # 两个统计键必须真的进 swanlab —— helper 的 docstring 声称「由 main() 写」，
     # 少了这两行就是空话（变异：删掉 update 分支 → 红）
-    assert '"v_mse": _ppo_stats["v_mse"]' in msrc, 'v_mse 没写进 swanlab'
-    assert '"v_clip_frac": _ppo_stats["v_clip_frac"]' in msrc, 'v_clip_frac 没写进 swanlab'
+    # C2 起上报收进共享 _log_iter_metrics（键不变），查整个模块源码
+    wsrc = inspect.getsource(st)
+    assert '"v_mse": _ppo_stats["v_mse"]' in wsrc, 'v_mse 没写进 swanlab'
+    assert '"v_clip_frac": _ppo_stats["v_clip_frac"]' in wsrc, 'v_clip_frac 没写进 swanlab'

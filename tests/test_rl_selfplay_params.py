@@ -61,6 +61,8 @@ _SPEC_TABLE = {
     'board_size': 9,
     'max_moves': 3 * 9 * 9,          # --max-moves 默认 None → 3*bs*bs
     'temperature': 1.0,
+    # A1：--temp-end 默认 0.1 = 修复前硬编码的衰减终点
+    'temp_end': 0.1,
     # ---- N 步 minimax 推演（去 MCTS 后新增的行为参数）----
     'lookahead_depth': 2,
     'lookahead_topk': 12,
@@ -85,7 +87,7 @@ _SPEC_TABLE = {
 # kwargs 里是短名）。`board_size` 由入参 bs 供给、不走 getattr，但同样是 dest
 # （worker 侧就取 `args.board_size`），一并锁住。
 _MAPPED_DESTS = (
-    'board_size', 'max_moves', 'temperature',
+    'board_size', 'max_moves', 'temperature', 'temp_end',
     'lookahead_depth', 'lookahead_topk', 'lookahead_width',
     'lookahead_temp', 'lookahead_mix',
 )
@@ -273,7 +275,7 @@ def test_flag_params_normalized_to_bool():
     """
     ns = _real_args()
     kw = st._selfplay_kwargs(ns, _BS)
-    for key in ('temperature', 'lookahead_temp', 'mix'):
+    for key in ('temperature', 'temp_end', 'lookahead_temp', 'mix'):
         val = kw[key]
         dflt = getattr(ns, 'lookahead_mix' if key == 'mix' else key)
         assert type(val) is type(dflt), \
@@ -337,6 +339,8 @@ _EXPECTED_PARAM_SURFACE = (
     ('--sims', 'int', 400),
     ('--max-moves', 'int', None),
     ('--temperature', 'float', 1.0),
+    # A1（2026-11-08）：温度衰减终点（策略净 temp_init→temp_end 可传参）
+    ('--temp-end', 'float', 0.1),
     # ---- 2026-09-30 去 MCTS：新增 5 个 N 步 minimax 推演参数 ----
     ('--lookahead-depth', 'int', 2),
     ('--lookahead-topk', 'int', 12),
@@ -353,15 +357,27 @@ _EXPECTED_PARAM_SURFACE = (
     ('--weight-decay', 'float', 0.0001),
     ('--value-lr-mult', 'float', 0.5),
     ('--result-queue-max', 'int', 100),
+    # A5（2026-11-08）：worker 推理设备（默认 cpu，GPU 留给主进程训练）
+    ('--worker-device', None, 'cpu'),  # 不带 type=，与 --device/--ver 同款
     ('--streaming', 'int', 0),
     ('--no-persist', 'int', 0),
     ('--ddp', 'int', 0),
     ('--device', None, 'auto'),
     ('--no-augment', 'int', 0),
+    # B3（2026-11-08）：增强倍数 1..8（默认 8 = 旧行为）
+    ('--aug-mult', 'int', 8),
     ('--clip-grad', 'float', 1.0),
     ('--grad-accum-steps', 'int', 1),
+    # B5（2026-11-08）：torch.compile 开关（默认关闭）
+    ('--try-compile', 'int', 0),
+    # B1（2026-11-08）：连续样本池（默认 list，行为不变）
+    ('--use-sample-pool', 'int', 0),
     ('--out', 'str', 'models/az'),
     ('--save-every', 'int', 1),
+    # A2（2026-11-08）：win-rate gate（默认关闭，行为不变）
+    ('--gate-eval-games', 'int', 0),
+    ('--gate-eval-every', 'int', 5),
+    ('--gate-threshold', 'float', 0.55),
     ('--parallel-games', 'int', 8),
     ('--onnx-model', 'str', None),
     ('--async-pipeline', 'int', 0),
@@ -411,6 +427,24 @@ _P3_0_NEW_PARAMS = (
 # 37 = 34 + 3 这个终点记成常量，使 P3-B 落地后本文件能自证总数对得上。
 _ROADMAP_POST_P3_B_TOTAL = 37
 _MCTS_PARAMS_TO_DELETE = 19
+
+
+_EXPERIMENT_NEW_PARAMS = (
+    # A1（2026-11-08）：温度衰减终点（policy 净 temp_init→temp_end 可传参）
+    ('--temp-end', 'float', 0.1),
+    # A2（2026-11-08）：win-rate gate（默认关闭，行为不变）
+    ('--gate-eval-games', 'int', 0),
+    ('--gate-eval-every', 'int', 5),
+    ('--gate-threshold', 'float', 0.55),
+    # A5（2026-11-08）：worker 推理设备（默认 cpu，GPU 留给主进程训练）
+    ('--worker-device', None, 'cpu'),
+    # B3（2026-11-08）：增强倍数 1..8（默认 8 = 旧行为）
+    ('--aug-mult', 'int', 8),
+    # B5（2026-11-08）：torch.compile 开关（默认关闭）
+    ('--try-compile', 'int', 0),
+    # B1（2026-11-08）：连续样本池（默认 list，行为不变）
+    ('--use-sample-pool', 'int', 0),
+)
 
 
 def _real_param_surface():
@@ -469,8 +503,8 @@ def test_param_surface_matches_itemised_list_exactly():
                        f'路线图 D11 只允许 P3.0 +3 个参数，不许顺手多加')
     assert not wrong, (f'这些参数的 type/default 与清单不符（实为 type, default, 期望）: '
                        f'{wrong}')
-    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 60, \
-        f'参数面应恰好 60 项（P3.0 前 51 + 3，去 MCTS 后 +5 推演 +1 权重，2026-10-18 删 --use-ema），实为 {len(surface)}'
+    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 68, \
+        f'参数面应恰好 68 项（67 + 2026-11-08 B1 加 --use-sample-pool），实为 {len(surface)}'
 
 
 def test_delta_is_exactly_three_ppo_kl_params():
@@ -488,10 +522,14 @@ def test_delta_is_exactly_three_ppo_kl_params():
     偏移 1。而这条用例的全部价值就在于「算式逐项相等」，偏移 1 会让它红在一个
     与被测行为无关的地方 —— 这是「删条目必须同步改算式」的又一个实例。
     ⚠ 2026-10-18：基线 52 → 51 —— 删除 `--use-ema`（EMA 整体下线）。
+    ⚠ 2026-11-08：新增 8 个实验参数（A1 `--temp-end`、A2 3 个 win-rate gate、
+    A5 `--worker-device`、B3 `--aug-mult`、B5 `--try-compile`、B1
+    `--use-sample-pool`）进入 `_EXPERIMENT_NEW_PARAMS`，从基数中扣除但
+    **计入** surface 总数：51 → 68，增量算式 9 → 17。
     """
     surface = _surface_by_flag()
     before = (set(_EXPECTED_PARAM_SURFACE) - set(_P3_0_NEW_PARAMS)
-              - set(_LOOKAHEAD_NEW_PARAMS))
+              - set(_LOOKAHEAD_NEW_PARAMS) - set(_EXPERIMENT_NEW_PARAMS))
     assert len(before) == 51, f'P3.0 前的基线应是 51 项，实为 {len(before)}'
     for flag, type_name, default in _P3_0_NEW_PARAMS:
         got = surface.get(flag, (None, _NO_DEFAULT))
@@ -503,8 +541,17 @@ def test_delta_is_exactly_three_ppo_kl_params():
         assert (got[0], got[1]) == (type_name, default), \
             f'{flag} 实为 type={got[0]} default={got[1]}，' \
             f'期望 type={type_name} default={default}'
-    assert len(surface) - len(before) == 9, \
-        f'增量应是 3 个 PPO/KL + 6 个推演/权重参数（{len(surface)} - {len(before)}）'
+    for flag, type_name, default in _EXPERIMENT_NEW_PARAMS:
+        if default is _NO_DEFAULT:
+            continue
+        got = surface.get(flag, (None, _NO_DEFAULT))
+        assert (got[0], got[1]) == (type_name, default), \
+            f'{flag} 实为 type={got[0]} default={got[1]}，' \
+            f'期望 type={type_name} default={default}'
+    assert len(surface) - len(before) == 17, \
+        (f'增量应是 3 个 PPO/KL + 6 个推演/权重参数 + 8 个 2026-11-08 实验参数'
+         f'（A1 温度终点 / A2 gate×3 / A5 worker 设备 / B3 aug-mult / B5 try-compile'
+         f' / B1 use-sample-pool）（{len(surface)} - {len(before)}）')
     assert not {f for f, _, _ in before} - set(surface), \
         '不允许删任何既有参数（MCTS 参数按 D1 保留定义、只归档）'
 

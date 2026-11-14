@@ -39,8 +39,13 @@ def _selfplay_kwargs(args, bs):
         'board_size': bs,
         # --max-moves 默认 None → 3×点数（与旧两处写法逐字一致）
         'max_moves': getattr(args, 'max_moves', None) or 3 * bs * bs,
-        # 采样温度（作用于 q；原来的 MCTS 构造温度语义已随 MCTS 一起归档）
+        # 采样温度初值（作用于 q）。A1（2026-11-08）修复：旧版此值传进
+        # self_play_game 后被丢弃 —— CLI 改 --temperature 不生效。现在真透传
+        # 到 policy_sampler.temperature_sample 的 temp_init（衰减起点）。
         'temperature': getattr(args, 'temperature', 1.0),
+        # A1: 温度衰减终点 —— 随手数 mc/30 线性从 temperature 衰减到本值。
+        # 旧实现终点硬编码 0.1；<=0 时整体退化为贪心采样。
+        'temp_end': getattr(args, 'temp_end', 0.1),
         # N 步 minimax 推演：与 webui 的 --policy-depth/width/topk 同一套语义
         'lookahead_depth': getattr(args, 'lookahead_depth', 2),
         'lookahead_topk': getattr(args, 'lookahead_topk', 12),
@@ -76,6 +81,15 @@ ARCHIVED_SEARCH_ARGS = {
     'priors_leaf': '叶子直接用先验（已钉死为签名默认）',
     'dir_alpha': '根 Dirichlet 噪声 α',
     'dir_eps': '根 Dirichlet 噪声权重',
+    # C1（2026-11-08）：去 MCTS 后在主入口已无消费点的 Phase-1/流式参数 —
+    # argparse 仍可解析（旧命令行不报错），传了不生效，留痕于此。
+    'dynamic_topk': '动态 topk（MCTS 期 Phase-1 优化，无搜索后无接收方）',
+    'dynamic_virtual_loss': '动态虚拟损失（同上，无接收方）',
+    'policy_pruning_thresh': '策略剪枝阈值（只在 MCTS 展开期消费）',
+    'streaming': '旧流式开关（历史过渡，现恒为流式，无分支消费）',
+    'no_persist': '旧临时 npz 落盘开关（现恒不落盘，无分支消费）',
+    'save_every': '「每隔几轮保存」 HistoricalFlag：best 逻辑实际每轮可存',
+    'batch_cap': 'MCTS 批量展开上限（无搜索后无接收方）',
 }
 
 

@@ -58,7 +58,7 @@ def _importance_weight(logp_old, logq, w_max):
 
 
 def _ppo_policy_loss(logits, mask, action, logp_old, adv, clip_eps, kl_coef,
-                     logq=None, w_max=20.0):
+                     logq=None, w_max=20.0, sync=True):
     """B2 策略侧损失：L = -E[w·min(r·A, clip(r,1±ε)·A)] - β·KL_k1。
 
     参数：
@@ -72,9 +72,15 @@ def _ppo_policy_loss(logits, mask, action, logp_old, adv, clip_eps, kl_coef,
       clip_eps / kl_coef      --ppo-clip / β（当前自适应值，非 argparse 初值）
       logq     (B,) or None   log q(action)（行为分布）。给了就算 B2 权重
       w_max    float          --importance-weight-max（w 的截断上下界倒数）
+      sync     bool           B2-perf（2026-11-08）：True（默认）= stats 全部
+                             .item() 成 float（旧行为：每统计量一次 D2H sync）。
+                             False = stats 里放 **0-d GPU tensor**，由调用方
+                             （train_epochs）在 epoch 边界统一 stack 后一次
+                             .item() —— 训练热路径每个 micro-batch 从 ~8 次
+                             sync 降到 0 次。训练侧恒传 False。
 
     返回 (loss, stats)，stats = {'kl', 'clip_frac', 'entropy', 'w_mean', 'w_clip_frac'}
-    （detach 后的 float）。
+    （sync=True 时为 float；False 时为同形状 0-d tensor，**装进 stats 的键不变**）。
 
      B2（2026-09-30）：surrogate 的**两项都乘 w**，KL **不乘**。
       - 乘 w：surrogate 估的是 E_{q}[w·min(...)]，正是 J(π_θ) 的无偏（截断后有偏）
@@ -112,15 +118,29 @@ def _ppo_policy_loss(logits, mask, action, logp_old, adv, clip_eps, kl_coef,
         else:
             logw = logp_old.reshape(-1).float() - logq.reshape(-1).float()
         hi = math.log(float(w_max))
-        stats = {
-            'kl': float((logp_old - logp_new_a).mean().item()),
-            'clip_frac': float(((ratio < 1.0 - clip_eps)
-                                | (ratio > 1.0 + clip_eps)).float().mean().item()),
-            'entropy': float((-(probs * logp_ent).sum(dim=-1).mean()).item()),
-            # w 的分布要看得见：w≡1 说明 π≈q（修正形同虚设），w 顶到上界说明
-            # 行为分布在系统性偏离策略族 —— 两者都该在日志里出现而不是静默。
-            'w_mean': float(w_t.mean().item()),
-            'w_clip_frac': float(((logw < -hi) | (logw > hi))
-                                 .float().mean().item()),
-        }
+        if sync:
+            stats = {
+                'kl': float((logp_old - logp_new_a).mean().item()),
+                'clip_frac': float(((ratio < 1.0 - clip_eps)
+                                    | (ratio > 1.0 + clip_eps)).float().mean().item()),
+                'entropy': float((-(probs * logp_ent).sum(dim=-1).mean()).item()),
+                # w 的分布要看得见：w≡1 说明 π≈q（修正形同虚设），w 顶到上界说明
+                # 行为分布在系统性偏离策略族 —— 两者都该在日志里出现而不是静默。
+                'w_mean': float(w_t.mean().item()),
+                'w_clip_frac': float(((logw < -hi) | (logw > hi))
+                                     .float().mean().item()),
+            }
+        else:
+            # B2-perf：键与语义不变，值 = 0-d GPU tensor（延后 .item()）。
+            # 训练热路径每 micro-batch ~8 次 D2H sync → 0 次，epoch 边界统
+            # 一搬。no_grad 下 detach 不改变数值。
+            stats = {
+                'kl': (logp_old - logp_new_a).mean().detach(),
+                'clip_frac': ((ratio < 1.0 - clip_eps)
+                              | (ratio > 1.0 + clip_eps)).float().mean().detach(),
+                'entropy': (-(probs * logp_ent).sum(dim=-1).mean()).detach(),
+                'w_mean': w_t.mean().detach(),
+                'w_clip_frac': ((logw < -hi) | (logw > hi))
+                               .float().mean().detach(),
+            }
     return loss, stats

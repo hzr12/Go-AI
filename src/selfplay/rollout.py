@@ -30,7 +30,7 @@ def _sample_rollout_move(policy, board, step, rng):
         return policy.sample_move(board, step, rng)
     return policy.sample_move(board, rng)
 
-def augment8(plane, target, n, action=None):
+def augment8(plane, target, n, action=None, n_transforms=8):
     """8 对称增强：4 旋转 × 2 镜像（全向量化，复用 GoBoard.apply_symmetry_batch）。
 
     旧版逐 t 8 次 np.rot90 + 8 次 Python 循环；新版把平面与目标棋盘各走一次
@@ -46,33 +46,38 @@ def augment8(plane, target, n, action=None):
       · pass 槽（n²）：进引擎前夹成 -1（引擎对 -1 不做任何变换），出引擎再
         还原 n²；
       · action=None：返回 2 元组，与旧行为逐位一致（legacy 对照测试钉死）。
+
+    B3（2026-11-08）：`n_transforms` 参数 —— 只算**前 K 个** D4 变换
+    （1..8，缺省 8 = 旧行为逐位一致）。B3 的 --aug-mult 靠它省掉「算了 8 路
+    再 [:K] 丢弃」的 8-K 路无效计算（K<8 时 believe 一次批量调用就省回来）。
     """
     plane = np.asarray(plane)
-    ids = np.arange(8, dtype=np.int64)
+    n_t = max(1, min(8, int(n_transforms)))
+    ids = np.arange(n_t, dtype=np.int64)
     # moves 占位（-1 = pass 不参与变换）；给了 action 时 8 路同入一个动作，
     # 引擎按各自 t 变换后返回 moves_out
-    tfs = np.full(8, -1, dtype=np.int64)
+    tfs = np.full(n_t, -1, dtype=np.int64)
     if action is not None and int(action) < n * n:
         tfs[:] = int(action)
-    planes_in = np.broadcast_to(plane, (8, plane.shape[0], n, n))
+    planes_in = np.broadcast_to(plane, (n_t, plane.shape[0], n, n))
     planes_out, moves_out = GoBoard.apply_symmetry_batch(planes_in, tfs, ids, n)
 
     board_t = np.asarray(target[:n * n]).reshape(n, n)
-    tb_in = np.broadcast_to(board_t, (8, 1, n, n))
+    tb_in = np.broadcast_to(board_t, (n_t, 1, n, n))
     tb_out, _ = GoBoard.apply_symmetry_batch(tb_in, tfs, ids, n)  # (8,1,n,n)
     pass_t = target[n * n]
 
     # 一次批量构造 target：(8, n²+1) = 棋盘部分 flatten + 末尾 pass 列
     tv = np.concatenate(
-        [tb_out[:, 0].reshape(8, n * n),
-         np.full((8, 1), pass_t, dtype=tb_out.dtype)], axis=1)
+        [tb_out[:, 0].reshape(n_t, n * n),
+         np.full((n_t, 1), pass_t, dtype=tb_out.dtype)], axis=1)
 
     if action is None:
         return [(np.ascontiguousarray(planes_out[i]), np.ascontiguousarray(tv[i]))
-                for i in range(8)]
+                for i in range(n_t)]
     return [(np.ascontiguousarray(planes_out[i]), np.ascontiguousarray(tv[i]),
              (n * n if int(moves_out[i]) < 0 else int(moves_out[i])))
-            for i in range(8)]
+            for i in range(n_t)]
 
 
 

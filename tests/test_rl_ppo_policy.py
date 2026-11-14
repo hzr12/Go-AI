@@ -419,8 +419,10 @@ def test_train_epochs_source_wires_ppo_only():
     msrc = inspect.getsource(st.main)
     for flag in ('--ppo-clip', '--kl-coef', '--kl-target'):
         assert flag in msrc, f"argparse 丢失 {flag}"
-    # swanlab 新增三键、既有键不动
-    assert '"entropy": _ppo_stats["entropy"]' in msrc
+    # swanlab 新增三键、既有键不动（C2 起上报在共享 _log_iter_metrics 内，
+    # keys 集合不变）
+    msrc_whole = inspect.getsource(st)
+    assert '"entropy": _ppo_stats["entropy"]' in msrc_whole
     assert '"ppo_clip": args.ppo_clip' in msrc
 
     # 采集端（2026-09-30 去 MCTS 后改）：温度采样搬进了 `policy_sampler`，
@@ -608,9 +610,11 @@ def test_buffer_columns_wired_to_right_tensors():
     state = np.random.get_state()
     try:
         np.random.seed(3)
-        # train_epochs 用 np.random.randint **有放回**抽 minibatch → 必须复现同一次抽
-        idx = np.random.randint(0, n, size=n)
-        batch = [buf[i] for i in idx]
+        # A7（2026-11-08）起 train_epochs 用 np.random.permutation **无放回**
+        # 抽 minibatch（每 epoch 重建、顺序切块）→ 必须复现同一次 permutation。
+        # n=8、batch=8、epochs=1 ⇒ 恰好一个 micro-batch = 整个 permutation。
+        idx = np.random.permutation(n)[:n]
+        batch = [buf[int(i)] for i in idx]
         planes = torch.from_numpy(np.stack([b[0] for b in batch])).float()
         mask = torch.from_numpy(np.stack([b[5] for b in batch]))
         actions_t = torch.tensor([b[1] for b in batch], dtype=torch.long)

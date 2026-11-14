@@ -202,8 +202,11 @@ def test_train_epochs_rejects_six_tuple_buffer():
     import inspect
     src = inspect.getsource(st.train_epochs)
     assert 'len(buffer[0]) != 7' in src, 'buffer 校验必须按 7 元组'
-    assert "'v_clip_frac': stat_vclip" in src, '既有统计键不能丢'
-    assert "'w_mean'" in src and "'w_clip_frac'" in src, 'B2 统计没接线'
+    # B2-perf（2026-11-08）：stat_* 改为 0-d tensor 列表 + 函数尾 _agg()
+    # （stack().mean().item() 单次 D2H）；统计键名不变，断言改为查 _agg 装配。
+    assert "'v_clip_frac': _agg(stat_vclip)" in src, '既有统计键不能丢'
+    assert "'w_mean': _agg(stat_wmean)" in src and "'w_clip_frac': _agg(stat_wclip)" in src, \
+        'B2 统计没接线'
     assert 'logq=logq_t' in src and 'w_max=w_max' in src, \
         'B2 权重没传进 _ppo_policy_loss'
 

@@ -27,10 +27,20 @@ RL 采集原来每手跑 `MCTS.search(simulations=sims)`：1 卡 910A 上 `--sim
 
 温度
 ----
-两级（与搬迁前的 `_temperature_sample` 逐字相同）：先随手数线性衰减
-1.0→0.1 的第二级温度，再作用在 q 上。它在这个模块里而不是调用方，因为
+两级（形态与搬迁前的 `_temperature_sample` 相同）：先随手数线性把温度从
+`temp_init` 衰减到 `temp_end`（`progress = mc/30`，进度满即到 `temp_end`），
+再作用在 q 上。它在这个模块里而不是调用方，因为
 「采样分布 = 温度作用后的分布」是本模块的契约，而 `logq` 必须取**同一次**
 采样分布上的 log-prob（动作与 logq 锚定同一个分布，否则重要性权重无意义）。
+
+A1（2026-11-08）：温度端点从硬编码 `1.0→0.1` 改为**可传参**
+（`temp_init` / `temp_end`，默认值 = 旧硬编码值，默认行为逐位不变）。此前
+`scripts/selfplay_train.py` 的 `--temperature` 只是把值传进
+`self_play_game` 然后被丢弃 —— 调参者改 CLI 温度没有任何效果。现在
+`--temperature` = 开局温度，真正的衰减终点由 `--temp-end` 显式给出。
+`temp_init <= 0` 语义贪心：不走指数锐化，直接在**未锐化的 q** 上取 argmax
+（确定性），此时 logq 取未锐化分布上的 log-prob（q 仍是一个可定义的分布，
+重要性权重 w = π/q 仍有意义；比「假装锐化 flyers」的糊弄语义诚实）。
 """
 from typing import NamedTuple, Tuple, Union
 
@@ -80,36 +90,50 @@ class MoveSample(NamedTuple):
     policy: np.ndarray
 
 
-def temperature_sample(probs, mc, rng=None):
-    """温度衰减采样（搬迁前的 `_temperature_sample`，逐字未改）。
+def temperature_sample(probs, mc, rng=None, temp_init=1.0, temp_end=0.1):
+    """温度衰减采样（搬迁前的 `_temperature_sample`，逐字未改的默认行为）。
 
     返回 (mv, logp_old, p_norm)：
       - `p_norm` 是**温度作用后**的归一化行为分布；
       - `logp_old` = log p_norm[mv]，必须是这个分布上的 log-prob；
       - 退化分支（p 全零，实践中不可达）强制 pass、不消耗 RNG、log-prob 记 0.0。
 
+    A1：`temp_init`/`temp_end` 可传（默认 = 旧硬编码 1.0/0.1，即「随手数从
+    temp_init 线性衰减到 temp_end」的原公式）。`temp_init <= 0` 走**贪心**：
+    不做指数锐化，直接在未锐化的 q 上取 argmax（确定性，不消耗 RNG），
+    log-prob 记未锐化分布上的 log q(mv)（q 仍可定义，w = π/q 语义成立）。
+
     默认仍用全局 `np.random`（保持既有 RNG 序列不变）；传 `rng` 给测试一个确定的
     采样源（`np.random.Generator` 或 `RandomState` 都有 `.choice`）。
     """
     n_actions = len(probs)
     progress = min(1.0, mc / max(30, 1))
-    temp = 1.0 - progress * (1.0 - 0.1)
+    temp = temp_init - progress * (temp_init - temp_end)
     p = np.asarray(probs).reshape(-1).astype(np.float64)
     p[-1] = max(p[-1], 0.0)
-    if temp > 0 and temp != 1.0:
-        p = p ** (1.0 / temp)
-    s = p.sum()
-    if s <= 0:
+    if temp_init > 0:
+        if temp > 0 and temp != 1.0:
+            p = p ** (1.0 / temp)
+        s = p.sum()
+        p_norm = p / s if s > 0 else np.zeros(n_actions, dtype=np.float64)
+        if s <= 0:
+            return n_actions - 1, 0.0, p_norm
+        chooser = np.random if rng is None else rng
+        mv = int(chooser.choice(n_actions, p=p_norm))
+        logp_old = float(np.log(p_norm[mv])) if p_norm[mv] > 0 else 0.0
+        return mv, logp_old, p_norm
+    # 贪心：未锐化分布上取 argmax；平票取第一个（np.argmax 的确定性行为）
+    p_sum = p.sum()
+    if p_sum <= 0:
         return n_actions - 1, 0.0, np.zeros(n_actions, dtype=np.float64)
-    p_norm = p / s
-    chooser = np.random if rng is None else rng
-    mv = int(chooser.choice(n_actions, p=p_norm))
-    logp_old = float(np.log(p_norm[mv])) if p_norm[mv] > 0 else 0.0
-    return mv, logp_old, p_norm
+    qg = p / p_sum
+    mv = int(np.argmax(qg))
+    logp_old = float(np.log(qg[mv])) if qg[mv] > 0 else 0.0
+    return mv, logp_old, qg
 
 
 def behavior_distribution(values, masked_policy, n_actions, lookahead_temp,
-                          mix=DEFAULT_MIX):
+                          mix=DEFAULT_MIX, legal_mask=None):
     """由推演价值构造**满支撑**的行为分布 q（温度作用之前）。
 
     Args:
@@ -119,6 +143,11 @@ def behavior_distribution(values, masked_policy, n_actions, lookahead_temp,
         lookahead_temp: 价值 → 概率的 softmax 温度（τ_v）。0.2 是 webui hybrid
             沿用的档位（`webui.py` 的 `softmax((ks - ks.max()) / 0.2)`）。
         mix: 分给根策略的质量（见模块 docstring 的「满支撑」）。
+        legal_mask: (n_actions,) bool 合法动作掩码（含 pass 槽）。A6：pi 全零
+            （网络 logits 全 ≤0）退化到均匀分布时，只在**合法点**上均匀 ——
+            旧实现给非法点也分了质量，采到非法点会被 `board.play()` 拒绝后
+            回退 pass（行为分布声称的概率与实际执行的动作不一致）。None 时
+            保留旧的全动作均匀回退（仅缺掩码的旧调用方会走到）。
 
     Returns:
         (n_actions,) float64，已归一；非法点恒为 0。
@@ -126,7 +155,20 @@ def behavior_distribution(values, masked_policy, n_actions, lookahead_temp,
     pi = np.asarray(masked_policy, dtype=np.float64).reshape(-1).copy()
     pi[pi < 0] = 0.0
     tot = pi.sum()
-    pi = pi / tot if tot > 0 else np.full(n_actions, 1.0 / max(n_actions, 1))
+    if tot > 0:
+        pi = pi / tot
+    else:
+        # A6：退化回退只允许合法动作。无掩码时退回旧的全动作均匀（旧行为）。
+        if legal_mask is None:
+            pi = np.full(n_actions, 1.0 / max(n_actions, 1))
+        else:
+            lm = np.asarray(legal_mask, dtype=np.bool_).reshape(-1)
+            cnt = int(lm.sum())
+            pi = np.zeros(n_actions, dtype=np.float64)
+            if cnt > 0:
+                pi[lm] = 1.0 / cnt
+            else:
+                pi[-1] = 1.0   # 极端兜底：pass 恒合法
 
     if values:
         ks = np.full(n_actions, -np.inf)
@@ -145,7 +187,8 @@ def behavior_distribution(values, masked_policy, n_actions, lookahead_temp,
 
 
 def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
-                lookahead_temp=0.2, mix=DEFAULT_MIX, mc=0, rng=None) -> MoveSample:
+                lookahead_temp=0.2, mix=DEFAULT_MIX, mc=0, rng=None,
+                temp_init=1.0, temp_end=0.1) -> MoveSample:
     """推演 + 采样一步。返回 `MoveSample`（字段见其 docstring）。
 
     Args:
@@ -157,6 +200,8 @@ def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
         mix: q 里分给根策略的质量（满支撑，默认 0.1）。
         mc: 当前手数（温度衰减用）。
         rng: 采样源（默认全局 np.random；测试传 Generator）。
+        temp_init / temp_end: A1 采样温度端点（CLI 的 `--temperature` /
+            `--temp-end`；默认 1.0/0.1 = 旧硬编码）；<=0 的 temp_init 走贪心。
 
      调用方负责：把 `sample.action` 落到盘上，若 `board.play()` 拒绝（理论上
     不会：q 只在合法点上有质量，但 pass 槽与 ko 规则仍可能拒绝），要回退 pass
@@ -197,12 +242,24 @@ def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
             n_channels=n_channels, topk=topk, width=width, depth=depth,
             planes=planes)
 
-    q0 = behavior_distribution(res.values, res.policy, n, lookahead_temp, mix)
-    mv, _, p_norm = temperature_sample(q0, mc, rng=rng)
+    q0 = behavior_distribution(res.values, res.policy, n, lookahead_temp, mix,
+                               legal_mask=mask)
+    mv, _, p_norm = temperature_sample(q0, mc, rng=rng,
+                                       temp_init=temp_init, temp_end=temp_end)
 
     pi = np.asarray(res.policy, dtype=np.float64).reshape(-1)
     pis = pi.sum()
-    pi = pi / pis if pis > 0 else np.full(n, 1.0 / max(n, 1))
+    if pis > 0:
+        pi = pi / pis
+    else:
+        # A6：网络输出全 ≤0 时只在**合法点**上均匀（非法点保持 0）——旧实现给
+        # 全动作均匀，非法点质量会被 play 拒绝后回退 pass，分布口径不一致。
+        pi = np.zeros(n, dtype=np.float64)
+        cnt = int(mask.sum())
+        if cnt > 0:
+            pi[mask] = 1.0 / cnt
+        else:
+            pi[-1] = 1.0
     logp_old = float(np.log(pi[mv])) if pi[mv] > 0 else 0.0
     logq = float(np.log(p_norm[mv])) if p_norm[mv] > 0 else 0.0
 

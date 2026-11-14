@@ -143,6 +143,14 @@ def _drain_queue_into_buffer(data_queue, buffer, args, bs, n_actions, max_stall=
     while len(buffer) < target:
         item = data_queue.get(timeout=0.5)
         if item:
+            # A3 配套（2026-11-08）：SelfPlayWorker.run() 连续失败后会把
+            # {'gid','error'} 回传再退出进程。此前收集循环只认 'data' ——
+            # 错误项会被无声跳过、worker 消失后靠 stall/max_wait 兜底报一个
+            # 「没产出」。现在立即抛出真实 traceback。
+            if 'error' in item:
+                raise RuntimeError(
+                    f"[selfplay] async worker gid={item.get('gid')} 内部异常：\n"
+                    f"{item['error']}")
             _process_game_data(item['data'], item['score'], bs, n_actions, buffer, args)
             collected += 1
             stall = 0
@@ -183,10 +191,32 @@ def _save_checkpoint(ai, args, bs, it):
     `--out models/az` 时是 `models/az.pth` —— 与 `args.out` 不是同一个文件，
     返回真实路径而不是让调用方复用 `args.out`，收尾打印的「最佳权重」才是
     磁盘上真实存在的那个。
+
+    C3（2026-11-08）：附带保存 RL 训练的**续训状态**—— optimizer/GradScaler
+    状态与 β 自适应值（ai._kl_beta）。旧版只存 model.state_dict()，断点续训时
+    AdamW 动量二阶矩从零开始、β 从 --kl-coef 初值重launch，首个 PPO step 的
+    ratio/KL 会突跳。恢复逻辑在 main() 的加载侧（键不存在时保持旧行为）。
     """
     out_path = args.out if args.out.endswith('.pth') else args.out + '.pth'
-    torch.save({"model": ai.model.state_dict(), "iter": it,
-                "board_size": bs, "args": vars(args)}, out_path)
+    ckpt = {"model": ai.model.state_dict(), "iter": it,
+            "board_size": bs, "args": vars(args)}
+    # C3: optimizer/scaler/β 状态（拿不到时省略，checkpoint 仍有效）
+    opt = getattr(ai, '_opt', None)
+    if opt is not None:
+        try:
+            ckpt['optimizer'] = opt.state_dict()
+        except Exception:      # pragma: no cover - state_dict 极少失败
+            pass
+    scaler = getattr(ai, '_scaler', None)
+    if scaler is not None:
+        try:
+            ckpt['scaler'] = scaler.state_dict()
+        except Exception:      # pragma: no cover
+            pass
+    kl_beta = getattr(ai, '_kl_beta', None)
+    if kl_beta is not None:
+        ckpt['kl_beta'] = float(kl_beta)
+    torch.save(ckpt, out_path)
     return out_path
 
 
@@ -207,8 +237,156 @@ def _finalize_checkpoint(ai, args, bs, it, best_path, saved_any):
 
 
 
+# --------------------------------------------------------------------------- #
+# B1（2026-11-08）：预分配连续样本池 —— 替代「逐行 append 小 ndarray + 训练期
+# 每 micro-batch np.stack(256 个 (C,n,n))」的双重开销。
+# --------------------------------------------------------------------------- #
+class SamplePool:
+    """连续大数组样本池（B1）。
+
+    每行仍是同样的 7 元组语义（planes, action, logp_old, z, v_old, mask,
+    logq；V7 时 planes = (spatial, global)），但物理存储是一个 (N,C,n,n)
+    连续 spatial 数组 +（V7 时）一个 (N,19) global 数组 + 6 个 (N,…) 常量数组。
+    写入端 `_process_game_data` 逐行写切片（无 Python 层 stack）；读端
+    `train_epochs` 用 fancy-index 一次取 (B,C,n,n)（numpy 层单次拷贝，
+    替代 256 次小数组 stack）。
+
+    V7 判断与掩码宽度在**首行写入时**惰性定型（构造时不要求 in_channels /
+    n_actions，与既有调用方解耦）。容量满自动 ×2 扩容；`clear()` 重置计数
+    （底层数组复用，不打回零分配）。
+    """
+
+    def __init__(self, capacity=4096):
+        self._cap = max(16, int(capacity))
+        self.count = 0
+        self._v7 = None          # 首行定型
+        self._n_actions = None
+        self.spatial = None      # (N,C,n,n) f32
+        self.gfeat = None        # (N,19) f32（仅 V7）
+        self.action = None       # (N,) i64
+        self.logp_old = None     # (N,) f32
+        self.z = None            # (N,) f32
+        self.v_old = None        # (N,) f32
+        self.mask = None         # (N,A) bool
+        self.logq = None         # (N,) f32
+
+    def __len__(self):
+        return self.count
+
+    def _ensure(self, planes_row, mask_row):
+        if self.spatial is not None:
+            return
+        mask_row = np.asarray(mask_row)
+        self._n_actions = int(mask_row.shape[0])
+        if isinstance(planes_row, tuple):
+            sp, gf = planes_row
+            self._v7 = True
+            c, n = int(sp.shape[0]), int(sp.shape[-1])
+            self.spatial = np.empty((self._cap, c, n, n), np.float32)
+            self.gfeat = np.empty((self._cap, int(np.asarray(gf).shape[0])),
+                                  np.float32)
+        else:
+            self._v7 = False
+            c, n = int(planes_row.shape[0]), int(planes_row.shape[-1])
+            self.spatial = np.empty((self._cap, c, n, n), np.float32)
+        self.action = np.empty(self._cap, np.int64)
+        self.logp_old = np.empty(self._cap, np.float32)
+        self.z = np.empty(self._cap, np.float32)
+        self.v_old = np.empty(self._cap, np.float32)
+        self.mask = np.empty((self._cap, self._n_actions), np.bool_)
+        self.logq = np.empty(self._cap, np.float32)
+
+    def _grow(self, need):
+        cap = self._cap
+        while cap < need:
+            cap *= 2
+        self.spatial = np.concatenate([self.spatial,
+                                       np.empty((cap - self._cap,
+                                                 *self.spatial.shape[1:]),
+                                                self.spatial.dtype)])
+        if self.gfeat is not None:
+            self.gfeat = np.concatenate([self.gfeat,
+                                         np.empty((cap - self._cap,
+                                                   self.gfeat.shape[1]),
+                                                  self.gfeat.dtype)])
+        self.action = np.concatenate([self.action, np.empty(cap - self._cap, np.int64)])
+        self.logp_old = np.concatenate([self.logp_old, np.empty(cap - self._cap, np.float32)])
+        self.z = np.concatenate([self.z, np.empty(cap - self._cap, np.float32)])
+        self.v_old = np.concatenate([self.v_old, np.empty(cap - self._cap, np.float32)])
+        self.mask = np.concatenate([self.mask, np.empty((cap - self._cap,
+                                                         self._n_actions), np.bool_)])
+        self.logq = np.concatenate([self.logq, np.empty(cap - self._cap, np.float32)])
+        self._cap = cap
+
+    def add_rows(self, rows):
+        """rows: 与 list 模式一致的 7 元组行序列（同一行的增强产物连续给出）。"""
+        if not rows:
+            return
+        if self.spatial is None:
+            self._ensure(rows[0][0], rows[0][5])
+        need = self.count + len(rows)
+        if need > self._cap:
+            self._grow(need)
+        i0 = self.count
+        i1 = need
+        if self._v7:
+            self.spatial[i0:i1] = np.stack([r[0][0] for r in rows])
+            self.gfeat[i0:i1] = np.stack([r[0][1] for r in rows])
+        else:
+            self.spatial[i0:i1] = np.stack([r[0] for r in rows])
+        self.action[i0:i1] = np.asarray([int(r[1]) for r in rows], np.int64)
+        self.logp_old[i0:i1] = np.asarray([float(r[2]) for r in rows], np.float32)
+        self.z[i0:i1] = np.asarray([float(r[3]) for r in rows], np.float32)
+        self.v_old[i0:i1] = np.asarray([float(r[4]) for r in rows], np.float32)
+        self.mask[i0:i1] = np.stack([np.asarray(r[5], bool) for r in rows])
+        self.logq[i0:i1] = np.asarray([float(r[6]) for r in rows], np.float32)
+        self.count = i1
+
+    def gather(self, idx):
+        """Fancy-index 取一个 batch，返回已切片的 numpy 视图/拷贝。
+
+        返回 (planes, mask, action, logp_old, z(,1), v_old(,1), logq, gfeat|None)
+        —— 形状与 train_epochs 消费端逐位一致（z/v_old 保持 (B,1) 与旧
+        unsqueeze(1) 后同形）。
+        """
+        i = np.asarray(idx)
+        if self._v7:
+            g = self.gfeat[i]
+        else:
+            g = None
+        return (self.spatial[i], self.mask[i], self.action[i],
+                self.logp_old[i], self.z[i].reshape(-1, 1),
+                self.v_old[i].reshape(-1, 1), self.logq[i], g)
+
+    def zs(self, max_n=4096):
+        """C2 指标上报用：z 列前 max_n 个样本的 ndarray。"""
+        if self.count == 0:
+            return np.zeros(0, np.float32)
+        return self.z[:min(self.count, max_n)]
+
+    def trim_keep_last(self, keep):
+        """超容量裁剪：保留最新 keep 行（与旧 list del buffer[:drop] 同语义）。"""
+        if self.count <= keep:
+            return
+        drop = self.count - keep
+        self.spatial = self.spatial[drop:]
+        if self.gfeat is not None:
+            self.gfeat = self.gfeat[drop:]
+        self.action = self.action[drop:]
+        self.logp_old = self.logp_old[drop:]
+        self.z = self.z[drop:]
+        self.v_old = self.v_old[drop:]
+        self.mask = self.mask[drop:]
+        self.logq = self.logq[drop:]
+        self.count = keep
+
+    def clear(self):
+        """清空但保留已分配容量（每轮迭代训完即清的路径走这里）。"""
+        self.count = 0
+
+
 def _process_game_data(game_data, score, bs, n_actions, buffer, args):
-    """处理一局自对弈数据（TD 价值标签 + 8 对称增强），加入 buffer。
+    """处理一局自对弈数据（TD 价值标签 + 对称增强 ×aug_mult），加入 buffer。
 
     2026-09-30（去 MCTS + B2）行契约：
       输入行 **8 元组** (planes, action, logp_old, to_play, mc, v_collect, mask,
@@ -220,7 +398,12 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
           自博弈里 value 头是**唯一**价值源（TD 的终局分混合项仍在）；
         logq = log q(action)（index 7），B2 重要性权重 w = π_θold/q 靠它。
       旧 6 元组（无 logq）与更早的 5 元组一律拒收并提示。
-    增强时动作与掩码走 augment8 的同一 D4 置换（动作亦被置换，见 augment8）。
+    增强时动作与掩码走同一 D4 置换（动作亦被置换，见 augment8）。
+
+    B3（2026-11-08）：增强倍数 `--aug-mult`（args.aug_mult，默认 8 = 旧行为）。
+    倍数 n 取 augment8 输出的**前 n 个 D4 变换**（god's identity t=0 恒含，
+    t=4 是镜像——前 1 个 = 不含任何翻转的弱增强）。1 = 每手只存原变换（等价
+    no_augment=1 但走同一路径）。训练吞吐 vs 数据余量的实验旋钮。
     """
     if game_data and len(game_data[0]) != 8:
         raise ValueError(
@@ -233,8 +416,14 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
     td_steps = getattr(args, 'td_steps', 3)
     td_ai = getattr(args, 'td_alpha_init', 0.2)
     td_ae = getattr(args, 'td_alpha_end', 0.9)
+    aug_mult = int(getattr(args, 'aug_mult', 8) or 1)
+    if aug_mult < 1 or aug_mult > 8:
+        raise ValueError(f'--aug-mult 应在 1..8，实得 {aug_mult}')
     players = np.asarray([row[3] for row in game_data])
     v_collect = np.asarray([row[5] for row in game_data])
+    # B1：SamplePool 在场时按「一局的全部行」聚集后一次 add_rows —— 写入端
+    # 从「逐行 append 小对象」变成「每局一次连续写」；list 模式行为逐位不变。
+    _pool_rows = [] if hasattr(buffer, 'add_rows') else None
     for mc_idx, row in enumerate(game_data):
         planes, action = row[0], int(row[1])
         logp_old, mask, logq = float(row[2]), row[6], float(row[7])
@@ -250,13 +439,33 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
             # 第一项是 (spatial, global) 元组 —— 训练循环按 b[0][0]/b[0][1] 解。
             spatial, gfeat = planes
             if getattr(args, 'no_augment', 0) == 1:
-                buffer.append(((spatial, gfeat), action, logp_old, z, v_old, mask, logq))
+                _row = ((spatial, gfeat), action, logp_old, z, v_old, mask, logq)
+                if _pool_rows is not None:
+                    _pool_rows.append(_row)
+                else:
+                    buffer.append(_row)
             else:
-                for pl, mk, ac in augment8(spatial, mask, bs, action=action):
-                    buffer.append(((pl, gfeat), int(ac), logp_old, z, v_old, mk, logq))
+                for pl, mk, ac in augment8(spatial, mask, bs, action=action,
+                                           n_transforms=aug_mult):
+                    _row = ((pl, gfeat), int(ac), logp_old, z, v_old, mk, logq)
+                    if _pool_rows is not None:
+                        _pool_rows.append(_row)
+                    else:
+                        buffer.append(_row)
         else:
             if getattr(args, 'no_augment', 0) == 1:
-                buffer.append((planes, action, logp_old, z, v_old, mask, logq))
+                _row = (planes, action, logp_old, z, v_old, mask, logq)
+                if _pool_rows is not None:
+                    _pool_rows.append(_row)
+                else:
+                    buffer.append(_row)
             else:
-                for pl, mk, ac in augment8(planes, mask, bs, action=action):
-                    buffer.append((pl, int(ac), logp_old, z, v_old, mk, logq))
+                for pl, mk, ac in augment8(planes, mask, bs, action=action,
+                                           n_transforms=aug_mult):
+                    _row = (pl, int(ac), logp_old, z, v_old, mk, logq)
+                    if _pool_rows is not None:
+                        _pool_rows.append(_row)
+                    else:
+                        buffer.append(_row)
+    if _pool_rows is not None:
+        buffer.add_rows(_pool_rows)
