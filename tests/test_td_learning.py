@@ -430,3 +430,45 @@ def test_score_mix_margin_monotone():
                                      score_mix=0.7, score_margin=20.0)
     assert z_raw0 == 0.0
     print("PASS margin 单调 + 平局归零")
+
+def test_process_game_data_score_mix_wiring():
+    """_process_game_data 的 --score-value-mix 确实透传到标签（getattr 静默失效防线）。"""
+    import argparse
+
+    bs, n_actions, n = 9, 82, 5
+    rng = np.random.default_rng(7)
+    game_data = []
+    for i in range(n):
+        planes = rng.normal(size=(12, bs, bs)).astype(np.float32)
+        action = int(rng.integers(0, n_actions))
+        mask = np.ones(n_actions, dtype=np.float32)
+        row = (planes, action, float(rng.uniform(-3, -0.1)), (1 if i % 2 == 0 else -1),
+               float(rng.uniform(-1, 1)), int(i % 3), mask, float(rng.uniform(-2, -0.2)))
+        game_data.append(row)
+    score = 12.0
+    base = dict(td=0, td_steps=3, td_alpha_init=0.2, td_alpha_end=0.9, no_augment=1)
+
+    a0 = argparse.Namespace(score_value_mix=0.0, score_value_margin=20.0, **base)
+    a1 = argparse.Namespace(score_value_mix=0.5, score_value_margin=20.0, **base)
+    # 缺属性 = 旧行为（getattr 兜底必须等价于 mix=0）
+    a2 = argparse.Namespace(**base)
+
+    b0, b1, b2 = [], [], []
+    for buf, ns in ((b0, a0), (b1, a1), (b2, a2)):
+        sp._process_game_data(game_data, score=score, bs=bs,
+                              n_actions=n_actions, buffer=buf, args=ns)
+    assert len(b0) == len(b1) == n
+    # 缺属性 ≡ mix=0
+    assert all(b0[i][3] == b2[i][3] for i in range(n)), '缺 score_value_mix 属性必须等价旧行为'
+    # mix=0.5 与 mix=0 不同（标签确实被改），且与纯函数逐位一致
+    players = np.asarray([row[3] for row in game_data])
+    rvs = np.asarray([row[5] for row in game_data])
+    diff = 0
+    for i in range(n):
+        expect, _, _ = compute_td_target(players, rvs, score, i, False, 3, 0.2, 0.9,
+                                         score_mix=0.5, score_margin=20.0)
+        assert abs(b1[i][3] - expect) < 1e-12, (i, b1[i][3], expect)
+        if abs(b1[i][3] - b0[i][3]) > 1e-9:
+            diff += 1
+    assert diff > 0, 'mix=0.5 未改变任何标签 —— 透传断了'
+    print(f"PASS _process_game_data 分差透传（{diff}/{n} 行标签改变）")

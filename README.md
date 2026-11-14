@@ -451,17 +451,22 @@ tanh 精确值 / 线性混合 + 方向保持 / margin 单调 + 平局归零）�
 python scripts/selfplay_train.py \
   --model models/sft_v7/best.pt \
   --board-size 19 --max-moves 640 --iters 200 --games-per-iter 32 \
-  --parallel-games 16 --mcts-threads 4 --num-threads 16 \
+  --parallel-games 16 \
   --temperature 1.0 --temp-end 0.1 --temp-moves 256 \
-  --root-noise 0.25 --mix 0.1 --mix-end 0.15 \
+  --root-noise 0.25 --lookahead-mix 0.1 --mix-end 0.15 \
   --optimizer muon --lr 3e-4 --value-lr-mult 0.5 \
   --score-value-mix 0.4 --score-value-margin 20 \
   --batch-size 512 --epochs 2 --buffer-size 1000 \
   --gate-eval-games 200 --gate-eval-every 2 --gate-threshold 0.55 \
   --async-pipeline 1 --device cuda \
-  --out models/az_v7 --save-every 2 \
+  --out models/az_v7 \
   --swanlab 1
 ```
+
+⚠ 别照抄旧文档里的 `--mcts-threads` / `--num-threads` / `--sims` / `--save-every`
+——它们随 MCTS 一起归档了（启动时会打印「已归档、不生效」的汇总行）。落子质量
+现在由 `--lookahead-*` 五个参数决定，落盘节奏由 `--save-every` 的同族逻辑
+（NEW BEST 触发）承担。
 
 要点：`--lr 3e-4`（自弈 PPO 比 SFT 保守一档；Muon 的 `match_rms_adamw` 让这个
 数值与 AdamW 同刻度）；`--root-noise 0.25` 只作用开局 256 手；仪表盘盯三处——
