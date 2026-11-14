@@ -28,9 +28,13 @@ V100 32GB 单卡正式训练:
         --parallel-games 8 --mcts-threads 3 --streaming \
         --device cuda --model models/c_v7_a100.pth.latest --out models/az_v7
 
-  ⚠ V100 是 sm_70：**没有 bf16**，所以本入口恒为 **FP16 + GradScaler**
-    （`maybe_autocast` 默认 float16，`_scaler` 在 cuda 上恒建）。SFT 那边在
-    A100 上是 BF16 无 scaler，两条链路的精度口径**不同**、别互相套用。
+  ⚠ AMP 精度由 `--amp-dtype` 决定（B5，2026-11-14）：
+    - `auto`（**默认**）= FP16 + GradScaler，与本入口历史行为逐位一致；
+    - `bf16` = bfloat16 且**不建** GradScaler（A100/A800/H100 等 sm_80+ 推荐：
+      bf16 指数位与 fp32 同宽，不会下溢，省掉 scale/unscale 与跳步判定）；
+    - `auto-cuda` = 按卡能力自动（sm_80+ → bf16，否则 fp16）；
+    - `fp16` = 同 auto，写出来只为可读性。
+    ⚠ 默认不动是硬要求：不写 `--amp-dtype` 时数值路径与 2026-11-14 之前完全相同。
   ⚠ 注意力统一走 `F.scaled_dot_product_attention` 的内置后端。
   ⚠ 没有多卡 RL：`--ddp 1` 默认 0，多卡未验证。
 """
@@ -193,6 +197,70 @@ def maybe_autocast(device, dtype=torch.float16):
         except TypeError:
             return torch.cuda.amp.autocast(enabled=True, dtype=dtype)
     return nullcontext()
+
+
+# --------------------------------------------------------------------------- #
+# B5（2026-11-14）：BF16 支持 —— AMP 精度与 GradScaler 由「卡能力 + CLI」共同决定
+# --------------------------------------------------------------------------- #
+# 背景：RL 这条链路此前**硬编码** FP16 + GradScaler（V100/sm_70 无 bf16 的历史
+# 包袱）。A100（sm_80+）上 bf16 是更优选择：
+#   - bf16 指数位与 fp32 同宽 ⇒ **不会下溢**，因此不需要 GradScaler（省掉每步
+#     一次 unscale/scale 判定与它带来的同步），也没有「跳步」这回事；
+#   - bf16 尾数只有 8 位，但 PPO 的中间量（advantage、ratio）我们本来就按 fp32
+#     算，autocast 只作用于卷积/线性 ⇒ 精度上不吃亏而吞吐更高。
+# 与 SFT 那条链路的口径**保持一致**（train_sft.py 的 Ampere+ 分支同样是
+# bf16 + use_scaler=False），两条链路别再各说一套。
+#
+# 关键约束：**默认行为必须逐位不变**。所以 `--amp-dtype` 的默认是 `auto`，
+# 其语义固定为 `float16`（= 历史行为）；想要 A100 的 bf16 必须显式
+# `--amp-dtype bf16`。真正的「自动选卡」只在用户写 `--amp-dtype auto-cuda`
+# 时才发生，且仅在 sm_80+ 才升级到 bf16。
+AMP_DTYPE_CHOICES = ('auto', 'fp16', 'bf16', 'auto-cuda')
+
+
+def _amp_dtype_from_arg(arg, device):
+    """把 `--amp-dtype` 解析成 (torch dtype, 是否建 GradScaler)。
+
+    返回 `(torch.float32, False)` 表示「不做 AMP」（CPU / 用户显式关）。
+
+    四个取值的语义：
+      - `auto`（默认）：**恒 float16 + GradScaler**。这是本链路的历史行为，
+        `--amp-dtype auto` 与「不写这个参数」逐位等价 —— 默认不动是硬要求。
+      - `fp16`：同 `auto`，写出来只为可读性（显式声明意图）。
+      - `bf16`：bfloat16，**不建 GradScaler**。不看卡能力 —— 用户显式要，
+        就照做；旧卡（V100/sm_70）上 bf16 会走 simulate 路径（慢但不炸），
+        启动日志会告警。这类「显式请求 vs 硬件」的冲突宁可慢也要讲清楚，
+        静默改回 fp16 会让人以为自己在训 bf16。
+      - `auto-cuda`：按 `torch.cuda.get_device_capability` 判：sm_80+ 用 bf16
+        （无 scaler），否则 fp16（有 scaler）。这是给「不知道卡是什么」的人
+        用的，也是唯一会自行改精度的取值。
+
+    CPU / 非 cuda 设备一律 fp32 + 无 scaler（与 `maybe_autocast` 的
+    nullcontext 对称：那边不在 CUDA 就什么都不开）。
+    """
+    dev = device.split(':')[0] if isinstance(device, str) else str(device)
+    if dev != 'cuda':
+        return torch.float32, False
+    arg = str(arg or 'auto').lower()
+    if arg == 'bf16':
+        return torch.bfloat16, False
+    if arg == 'auto-cuda':
+        try:
+            _idx = int(device.split(':')[1]) if ':' in str(device) else 0
+            cap = torch.cuda.get_device_capability(_idx)
+        except Exception:      # pragma: no cover - 取不到能力就按最保守的来
+            cap = (0, 0)
+        if cap >= (8, 0):
+            return torch.bfloat16, False
+        return torch.float16, True
+    # auto / fp16 / 任何写错的值（argparse 已挡，这里再兜一层）
+    return torch.float16, True
+
+
+def _amp_dtype_name(dtype):
+    """给日志/checkpoint 用的短名（'float16' -> 'fp16'）。"""
+    s = str(dtype).split('.')[-1]
+    return {'float16': 'fp16', 'bfloat16': 'bf16', 'float32': 'fp32'}.get(s, s)
 
 
 # --------------------------------------------------------------------------- #
@@ -510,7 +578,9 @@ def train_epochs(ai, buffer, args, device):
       （既有键一个不动；w_* 两个是 B2 新增）。
 
     N1: 旧卡（如 V100/sm_70）无 BF16，FP16 autocast 配 GradScaler 防下溢；
-        CUDA 旧卡 FP16 同样需要。
+        B5（2026-11-14）起精度由 `--amp-dtype` 决定（默认 fp16 不变，
+        A100 可显式 `bf16`），bf16 下**不建** GradScaler（见
+        `_amp_dtype_from_arg` 的取值语义）。
     C3: optimizer/GradScaler 跨迭代挂在 ai 上复用（保留 Adam 动量），
         LR scheduler 每轮按当前 buffer 大小重建。
     N4: pin_memory 收窄为仅 CUDA（与 train_sft 对齐）。
@@ -541,6 +611,14 @@ def train_epochs(ai, buffer, args, device):
         raise ValueError(f'--importance-weight-max 必须 ≥ 1，实得 {w_max}')
 
     device_prefix = device.split(':')[0] if isinstance(device, str) else str(device)
+
+    # B5（2026-11-14）：AMP 精度 + 是否需要 GradScaler 由 `--amp-dtype` 决定。
+    # 默认 `auto` ⇒ fp16 + scaler，与本链路历史行为逐位一致。
+    # 每次进 train_epochs 都重算：cheap（一次 split + 至多一次能力查询），
+    # 且不用缓存 —— 缓存意味着「同一个 ai 换设备/换参数」时会拿到旧精度。
+    amp_dtype, use_scaler = _amp_dtype_from_arg(
+        getattr(args, 'amp_dtype', 'auto'), device)
+    ai._amp_dtype = amp_dtype          # checkpoint 侧要记，供迁移时对比
 
     # AdamW 参数分组：value head 用独立学习率
     no_decay = ['bias', 'bn', 'Norm']
@@ -589,12 +667,15 @@ def train_epochs(ai, buffer, args, device):
                       flush=True)
             finally:
                 ai._rl_restore_optimizer = None
-        if device_prefix == 'cuda':
+        if use_scaler:
             if hasattr(torch.amp, 'GradScaler'):
                 ai._scaler = torch.amp.GradScaler('cuda', enabled=True)
             else:
                 ai._scaler = torch.cuda.amp.GradScaler(enabled=True)
         else:
+            # B5：bf16（或 fp32）不需要 loss scaling —— bf16 指数位与 fp32
+            # 同宽，下溢不是风险；留着 scaler 反而每步多一次 scale/unscale
+            # 与一次「有没有跳步」的判定。
             ai._scaler = None
         # C3: GradScaler 状态同理（scale 本身续接，防 fp16 首步重新试探）
         _saved_scaler = getattr(ai, '_rl_restore_scaler', None)
@@ -607,6 +688,14 @@ def train_epochs(ai, buffer, args, device):
                       flush=True)
             finally:
                 ai._rl_restore_scaler = None
+        elif _saved_scaler is not None:
+            # B5：存档是 fp16（有 scale）而当前精度是 bf16/fp32（不建 scaler）
+            # ⇒ scale 本身没有意义，直接丢弃。说出来，否则「续训有没有接上」
+            # 又要靠猜。
+            print(f'[selfplay] 当前 amp_dtype={_amp_dtype_name(amp_dtype)} '
+                  f'不需要 GradScaler，丢弃存档中的 fp16 scale 状态（B5）',
+                  flush=True)
+            ai._rl_restore_scaler = None
     opt = ai._opt
     scaler = getattr(ai, '_scaler', None)
 
@@ -813,7 +902,7 @@ def train_epochs(ai, buffer, args, device):
                 v_old = v_old.to(device, non_blocking=pin_mem)
                 logq_t = logq_t.to(device, non_blocking=pin_mem)
 
-            with maybe_autocast(device):
+            with maybe_autocast(device, amp_dtype):
                 out = model(planes, gfeat) if _is_v7 else model(planes)
                 # V7 返回 dict（policy_logits / outcome_logits），12 通道返回
                 # (policy, value) 元组。`GoAI._split_model_output` 把两种形态
@@ -1067,6 +1156,13 @@ def main():
     # 设备
     ap.add_argument("--device", default="auto",
                     help="设备选择：auto/cuda/cpu")
+    # B5（2026-11-14）：AMP 精度。默认 auto = 历史行为（fp16 + GradScaler），
+    # 逐位不变；A100 想用 bf16 必须显式写 bf16 或 auto-cuda。
+    ap.add_argument("--amp-dtype", default="auto", choices=list(AMP_DTYPE_CHOICES),
+                    help="CUDA 上的 AMP 精度：auto（默认，fp16+scaler，"
+                         "与历史行为逐位一致）/ fp16（同 auto，显式声明）/ "
+                         "bf16（bfloat16，不建 GradScaler；A100 等 sm_80+ 推荐）/ "
+                         "auto-cuda（按卡能力自动：sm_80+ 用 bf16，否则 fp16）")
     
     ap.add_argument("--no-augment", type=int, default=0, choices=[0, 1],
                     help="关闭 8 对称增强 (0=开启, 1=关闭)")
@@ -1244,6 +1340,28 @@ def main():
 
     ai = GoAI(model_path=args.model, board_size=args.board_size, device=device,
               use_amp=True, attn_mode="window", attn_window=7)
+
+    # B5（2026-11-14）：启动时把解析后的 AMP 精度讲清楚。为什么要在**这里**
+    # 打而不是等 train_epochs：train_epochs 首轮才建 scaler，而「我到底用了
+    # 什么精度训练」是启动就该知道的事——真机上见过训了半天才发现还在 fp16。
+    # 显式 style 与硬件冲突时额外告警（不擅自改回 fp16，见 _amp_dtype_from_arg）。
+    _boot_amp_dtype, _boot_use_scaler = _amp_dtype_from_arg(
+        getattr(args, 'amp_dtype', 'auto'), device)
+    if is_main:
+        print(f'[selfplay] AMP: amp_dtype={_amp_dtype_name(_boot_amp_dtype)} '
+              f'scaler={"on" if _boot_use_scaler else "off"} '
+              f'（--amp-dtype {getattr(args, "amp_dtype", "auto")}）',
+              flush=True)
+        if _boot_amp_dtype == torch.bfloat16 and device.split(':')[0] == 'cuda':
+            try:
+                _cap = torch.cuda.get_device_capability(
+                    int(device.split(':')[1]) if ':' in device else 0)
+            except Exception:      # pragma: no cover
+                _cap = (0, 0)
+            if _cap < (8, 0):
+                print(f'[selfplay] ⚠ 显式要了 bf16，但本卡是 sm_{_cap[0]}{_cap[1]}'
+                      f'（无原生 bf16 支持）—— 会走 simulate 路径，能跑但更慢。'
+                      f'这张卡上 fp16 才是对的（--amp-dtype auto）', flush=True)
 
     # C3（2026-11-08）：从 checkpoint 恢复 RL 续训状态（optimizer/GradScaler/β）。
     # _save_checkpoint 现在附带 'optimizer'/'scaler'/'kl_beta' 三键；GoAI 加载

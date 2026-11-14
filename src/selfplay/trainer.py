@@ -234,6 +234,12 @@ def _save_checkpoint(ai, args, bs, it):
     kl_beta = getattr(ai, '_kl_beta', None)
     if kl_beta is not None:
         ckpt['kl_beta'] = float(kl_beta)
+    # B5（2026-11-14）：记下这份权重是哪种精度训出来的。它**不影响**加载
+    # （权重始终 fp32，AMP 只在算子内部转换），作用是可追溯：换精度续训时
+    # 能一眼看出断点前后是不是同一条数值路径，而不是靠猜日志。
+    amp_dtype = getattr(ai, '_amp_dtype', None)
+    if amp_dtype is not None:
+        ckpt['amp_dtype'] = str(amp_dtype).split('.')[-1]
     torch.save(ckpt, out_path)
     return out_path
 

@@ -19,7 +19,7 @@
 - [2. 架构：数据 → 特征 → 模型 → 训练 → 推理](#2-架构数据--特征--模型--训练--推理)
 - [3. 三条流与三个训练段](#3-三条流与三个训练段)
 - [4. 当前进度](#4-当前进度)
-- [4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B4](#41-自对弈rl方向与采集质量2026-11-14-b1b4)
+- [4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B5](#41-自对弈rl方向与采集质量2026-11-14-b1b5)
 - [5. 会静默出错的 10 个坑](#5-会静默出错的-10-个坑)
 - [6. 关键决策与理由](#6-关键决策与理由)
 - [7. 已知限制](#7-已知限制)
@@ -364,7 +364,7 @@ scale。没有这道闸门时，「训练死了但还在跑」—— 除 `loss=n
 | RL（段外） | ✅ 可跑 | 但 MCTS 已归档，采集走 lookahead |
 | NPU 融合注意力探针 | — 已废弃 | NPU 支持已移除（详见 [§7](#7-已知限制) 条目 10） |
 
-### 4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B4
+### 4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B5
 
 两批改动合起来回答一个问题：**纯 19 路自对弈怎么才能练出东西**。默认值一律
 取「19 路 + 可观测 + 采集质量优先」，但每条都留了把旧行为拨回来的旋钮。
@@ -445,7 +445,8 @@ tanh 精确值 / 线性混合 + 方向保持 / margin 单调 + 平局归零）�
 
 #### B4：云端 A100 起跑命令（19 路 Muon 自弈）
 
-单机自弈 + 训练（CUDA 上 autocast+GradScaler 恒开，无需精度旗）：
+单机自弈 + 训练（`--amp-dtype auto-cuda` 在 sm_80+ 的 A100 上自动落
+BF16 且免 GradScaler；见 B5）：
 
 ```bash
 python scripts/selfplay_train.py \
@@ -458,7 +459,7 @@ python scripts/selfplay_train.py \
   --score-value-mix 0.4 --score-value-margin 20 \
   --batch-size 512 --epochs 2 --buffer-size 1000 \
   --gate-eval-games 200 --gate-eval-every 2 --gate-threshold 0.55 \
-  --async-pipeline 1 --device cuda \
+  --async-pipeline 1 --device cuda --amp-dtype auto-cuda \
   --out models/az_v7 \
   --swanlab 1
 ```
@@ -474,6 +475,26 @@ python scripts/selfplay_train.py \
 或先后手偏差、`game/value_mse` 应随 score-value-mix 生效稳步下降。续训接续
 checkpoint 即可（β/scaler/optimizer 状态都在存档里；换优化器会按新初始化重开，
 见 B3 注意）。
+
+#### B5：`--amp-dtype` 精度选择（2026-11-14）
+
+自弈训练的混合精度从「CUDA 恒 fp16+GradScaler」参数化为 `--amp-dtype`：
+
+| 取值 | CUDA 行为 | CPU 行为 | GradScaler |
+|---|---|---|---|
+| `auto`（默认） | fp16 + scaler | fp32 | 开（**历史行为不变**） |
+| `fp16` | fp16 + scaler | fp32 | 开 |
+| `bf16` | bf16 | fp32 | **关**（bf16 指数位与 fp32 同宽，不需 loss scaling） |
+| `auto-cuda` | sm_80+ → bf16 免 scaler；否则 fp16+scaler | fp32 | 按卡 |
+
+为什么默认不动：`auto` 逐位等价改造前（fp16+scaler），V100 等旧卡部署不受影响。
+A100/H100 推荐 `auto-cuda`（上面 B4 命令已带）：BF16 数值域与 fp32 同宽，
+无溢出/下溢问题，也免掉 scaler 的 scale/unscale 与跳步判定。
+⚠ 显式 `--amp-dtype bf16` 在无原生 bf16 的卡（sm_70 等）会走 torch 的
+simulate 路径——能跑但更慢，启动日志会打印 ⚠ 提醒。
+跨精度续训：fp16 存档 → bf16 续训时 scaler 状态无处安放，启动日志明说
+「不需要 GradScaler，丢弃存档中的 fp16 scale 状态」；`amp_dtype` 已记入
+checkpoint。测试：`tests/test_rl_amp_dtype.py`（19 项）。
 
 ---
 
