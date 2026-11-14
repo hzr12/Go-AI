@@ -101,6 +101,7 @@ from src.selfplay.trainer import (  # noqa: E402
     _finalize_checkpoint,
     _pipeline_has_live_worker,
     _process_game_data,
+    _aggregate_game_stats,
     _save_checkpoint,
     _shutdown_async_pipeline,
     compute_td_target,
@@ -113,7 +114,7 @@ from src.selfplay.trainer import (  # noqa: E402
 # --------------------------------------------------------------------------- #
 
 def _log_iter_metrics(swanlab_logger, ai, buffer, args, it, avg_loss,
-                      total_games, dt, collected=None):
+                      total_games, dt, collected=None, game_stats=None):
     """C2（2026-11-08）：迭代指标的 swanlab 上报，sync/async 两分支共用。
     旧行为只在 sync 分支上报 —— async 分支训练后直接清 buffer，kl/clip_frac/
     v_mse/w_* 全程不上报（RL 训练在 async 模式完全不可观测）。抽成共享函数后
@@ -124,7 +125,19 @@ def _log_iter_metrics(swanlab_logger, ai, buffer, args, it, avg_loss,
     td/z_std / td/enabled + _ppo_stats 的 kl / clip_frac / entropy /
     v_mse / v_clip_frac / w_mean / w_clip_frac。
     buffer 在训练后可能已被调用方清空 —— z 统计取自上报时刻仍持有的行。
+
+    B1（2026-11-14）：`game_stats`（本迭代 `_process_game_data` 逐局返回的
+    单局质量 dict 列表）聚合出 game/* 五键——moves_mean / pass_rate /
+    black_win_rate / value_mse / open_neglogq（语义见 trainer.game_quality_stats）。
+    无 swanlab 也打一行 console（同步/异步共用），采集质量不接 swanlab 也可见。
     """
+    agg = _aggregate_game_stats(game_stats) if game_stats else {}
+    if agg:
+        print(f"  [game-quality] moves={agg['game/moves']:.0f} "
+              f"pass={agg['game/pass_rate']:.2%} "
+              f"black_win={agg['game/black_win_rate']:.2f} "
+              f"value_mse={agg['game/value_mse']:.3f} "
+              f"open_H~={agg['game/open_neglogq']:.2f}", flush=True)
     if swanlab_logger is None:
         return
     if hasattr(buffer, 'zs'):
@@ -160,6 +173,8 @@ def _log_iter_metrics(swanlab_logger, ai, buffer, args, it, avg_loss,
                 "w_mean": _ppo_stats["w_mean"],
                 "w_clip_frac": _ppo_stats["w_clip_frac"],
             })
+    if agg:
+        log.update(agg)
     swanlab_logger.log(log, step=it)
 
 def _auto_select_device():
@@ -909,12 +924,15 @@ def train_epochs(ai, buffer, args, device):
 def main():
     ap = argparse.ArgumentParser(description="AlphaZero 式自对弈无监督训练（50GB 约束优化版）")
     ap.add_argument("--model", type=str, default=None, help="初始权重（如 SFT 预训练）")
-    ap.add_argument("--board-size", type=int, default=9)
+    ap.add_argument("--board-size", type=int, default=19,
+                    help="训练盘面（B1：纯 19×19 方向，默认 19；9 路旧命令行仍可解析）")
     ap.add_argument("--iters", type=int, default=5, help="迭代轮数")
     ap.add_argument("--games", type=int, default=4, help="每轮自对弈局数")
     ap.add_argument("--sims", type=int, default=400,
                     help="【已归档】自对弈每步 MCTS 模拟数（RL 去 MCTS，不生效）")
-    ap.add_argument("--max-moves", type=int, default=None, help="单局手数上限（默认 3×点数）")
+    ap.add_argument("--max-moves", type=int, default=640,
+                    help="单局手数上限（B1 默认 640：19 路正常 200-300 手，"
+                         "上限防劫循环/僵局烧采集；None=3×点数 旧行为）")
     ap.add_argument("--temperature", type=float, default=1.0,
                     help="采样温度锐化初值（作用于行为分布 q；ratio 两侧仍是无温度的 π）。"
                          "随手数 mc/30 线性衰减到 --temp-end；<=0 = 贪心 argmax。"
@@ -1021,13 +1039,16 @@ def main():
                          "与逐行 append 开销；默认 0 保持旧行为，正式训练建议 1")
     ap.add_argument("--out", type=str, default="models/az", help="权重输出路径")
     ap.add_argument("--save-every", type=int, default=1, help="每隔几轮保存最佳权重")
-    # A2（2026-11-08）：win-rate gate。默认关闭（games=0）保持旧行为；正式训练建议 --gate-eval-games 16 --gate-eval-every 5。
-    ap.add_argument("--gate-eval-games", type=int, default=0,
+    # A2（2026-11-08）：win-rate gate。B1（2026-11-14）默认开启（200 局 / 每 2 轮）：
+    # 无门禁的「loss 挑 best」在 RL 里不可比（KL/β 自适应下 loss 量纲漂移），
+    # 挑出来的 best 可能是退化解。9 路调试时可显式传 0 关掉。
+    ap.add_argument("--gate-eval-games", type=int, default=200,
                     help=">0 时开启 win-rate gate：每 gate-eval-every 轮用当前权重"
                          "与 best 权重对弈 N 局（policy 选点，黑白各半），胜率超过"
-                         "阈值才换 best（替代不可比的总 loss 挑选）；0=关闭")
-    ap.add_argument("--gate-eval-every", type=int, default=5,
-                    help="win-rate gate 的评估间隔（迭代轮数）")
+                         "阈值才换 best（替代不可比的总 loss 挑选）；"
+                         "B1 默认 200=开启，0=关闭")
+    ap.add_argument("--gate-eval-every", type=int, default=2,
+                    help="win-rate gate 的评估间隔（迭代轮数；B1 默认 2）")
     ap.add_argument("--gate-threshold", type=float, default=0.55,
                     help="win-rate gate 的换 best 胜率阈值（含平局折 0.5）")
     
@@ -1251,6 +1272,8 @@ def main():
 
     for it in range(1, args.iters + 1):
         t0 = time.perf_counter()
+        # B1：本迭代单局质量指标（_process_game_data 逐局返回，迭代末聚合上报）
+        iter_stats = []
 
         if is_main:
             print(f"\n[iter {it}/{args.iters}] 开始自对弈...", flush=True)
@@ -1279,7 +1302,8 @@ def main():
                     # 另有绝对无产出上限 max_wait=1800s 兜底「活着却一局都不出」）
                     collected = _drain_queue_into_buffer(
                         pipeline.data_queue, buffer, args, bs, n_actions,
-                        alive_fn=lambda: _pipeline_has_live_worker(pipeline))
+                        alive_fn=lambda: _pipeline_has_live_worker(pipeline),
+                        stats_out=iter_stats)
                     total_games += collected
 
                     if collected > 0 and is_main:
@@ -1312,7 +1336,8 @@ def main():
                         _dt_async = time.perf_counter() - t0
                         _log_iter_metrics(swanlab_logger, ai, buffer, args, it,
                                           avg_loss, total_games, _dt_async,
-                                          collected=collected)
+                                          collected=collected,
+                                          game_stats=iter_stats)
 
                         # 清空 buffer（B1：pool 走 clear() 保容量复用）
                         if hasattr(buffer, 'clear'):
@@ -1339,7 +1364,9 @@ def main():
                         nonlocal total_games
                         game_data = result['data']
                         score = result['score']
-                        _process_game_data(game_data, score, bs, n_actions, buffer, args)
+                        iter_stats.append(
+                            _process_game_data(game_data, score, bs, n_actions,
+                                               buffer, args))
                         total_games += 1
                         if is_main:
                             print(f"  [game {result['gid']+1}] score={score:+.1f} "
@@ -1352,7 +1379,9 @@ def main():
                 for g in range(args.games):
                     game_data, score = self_play_game(
                         ai, **_selfplay_kwargs(args, bs))
-                    _process_game_data(game_data, score, bs, n_actions, buffer, args)
+                    iter_stats.append(
+                        _process_game_data(game_data, score, bs, n_actions,
+                                           buffer, args))
                     total_games += 1
                     if is_main:
                         print(f"  [iter {it} game {g + 1}] score={score:+.1f} "
@@ -1409,7 +1438,8 @@ def main():
                       f"games={total_games} {dt:.0f}s", flush=True)
                 # C2：swanlab 迭代指标（与 async 分支共用同一份上报函数）
                 _log_iter_metrics(swanlab_logger, ai, buffer, args, it,
-                                  avg_loss, total_games, dt, collected=None)
+                                  avg_loss, total_games, dt, collected=None,
+                                  game_stats=iter_stats)
 
                 # 同步模式：每轮训练完成后重置 buffer（训完即清，避免旧局
                 # 与新网络视角的 TD 标签混用；与 async 分支清空语义一致）。

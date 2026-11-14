@@ -111,7 +111,7 @@ def _shutdown_async_pipeline(holder):
 
 
 def _drain_queue_into_buffer(data_queue, buffer, args, bs, n_actions, max_stall=120,
-                             alive_fn=None, max_wait=1800.0):
+                             alive_fn=None, max_wait=1800.0, stats_out=None):
     """从异步流水线数据队列收集到 buffer 达标，返回本轮 collected 局数。
 
     AsyncDataQueue.get 超时会自行吞掉 queue.Empty 并返回 None。
@@ -151,7 +151,11 @@ def _drain_queue_into_buffer(data_queue, buffer, args, bs, n_actions, max_stall=
                 raise RuntimeError(
                     f"[selfplay] async worker gid={item.get('gid')} 内部异常：\n"
                     f"{item['error']}")
-            _process_game_data(item['data'], item['score'], bs, n_actions, buffer, args)
+            _st = _process_game_data(item['data'], item['score'], bs,
+                                     n_actions, buffer, args)
+            # B1：单局质量指标顺手带出（调用方传列表就收集，不传不影响）
+            if stats_out is not None:
+                stats_out.append(_st)
             collected += 1
             stall = 0
             silent_since = time.monotonic()
@@ -385,6 +389,72 @@ class SamplePool:
         self.count = 0
 
 
+def game_quality_stats(game_data, score, n_actions):
+    """单局自对弈质量指标（B1 仪表盘，纯函数——不写 buffer、不落盘）。
+
+    selfplay_train 的 sync/async 两条采集路径每局都过 `_process_game_data`，
+    在那里顺手算一份本函数的返回值，迭代末聚合上报（swanlab game/* 键 +
+    console 行）。六指标里的「盘面重复率」需要采集端做盘面哈希，留给 B2；
+    本函数只算**能从采集行直接得到**的五个：
+
+      moves           手数（行数）。19 路健康值 200-300；<50 或顶满上限
+                      说明采集塌缩（开局崩溃 / 劫循环 / 一边倒）。
+      pass_rate       pass 手占比（action == n_actions-1）。健康值 <5%；
+                      飙升 = value/策略头对「无路可走」的退化共识。
+      black_win_rate  黑胜率（score>0 → 1.0；score<0 → 0.0；平局折 0.5）。
+                      贴目下黑白应大致均衡，长期偏离 = 采集或贴目口径有偏。
+      value_mse       value 校准误差：mean((v_collect - z_final)²)，z_final
+                      与 compute_td_target 的 z_raw 同口径（to_play 视角终局
+                      胜负 ±1/0）。这是「采集时 value 头对结局有多惊讶」——
+                      TD 标签质量与探索效率的先行指标。
+      open_neglogq    开局熵代理：mc<10 的行取 -log q(a) 均值。a~q 采样下
+                      E[-log q(a)] = H(q)（无偏单样本估计）。开局熵塌缩 =
+                      多样性丢失（开局全是同一套），是 19 路自弈最先坏掉的
+                      指标；logq==0.0 的钳制行会低估熵，忽略不计。
+
+    采集行 8 元组 (planes, action, logp_old, to_play, mc, v_collect, mask,
+    logq)——与 _process_game_data 的输入契约一致；行按时间序。
+    """
+    n = len(game_data)
+    if n == 0:
+        return {"moves": 0, "pass_rate": 0.0, "black_win_rate": 0.5,
+                "value_mse": 0.0, "open_neglogq": 0.0}
+    actions = np.asarray([int(r[1]) for r in game_data])
+    players = np.asarray([float(r[3]) for r in game_data])
+    v_collect = np.asarray([float(r[5]) for r in game_data])
+    logq = np.asarray([float(r[7]) for r in game_data])
+    # 终局 z（to_play 视角）——逐字对照 compute_td_target 的 z_raw 三分支
+    if score > 0:
+        z_final = np.where(players == 1.0, 1.0, -1.0)
+    elif score < 0:
+        z_final = np.where(players == 1.0, -1.0, 1.0)
+    else:
+        z_final = np.zeros(n)
+    opening = logq[np.asarray([int(r[4]) for r in game_data]) < 10]
+    return {
+        "moves": n,
+        "pass_rate": float(np.mean(actions == n_actions - 1)),
+        "black_win_rate": 1.0 if score > 0 else (0.0 if score < 0 else 0.5),
+        "value_mse": float(np.mean((v_collect - z_final) ** 2)),
+        "open_neglogq": float(np.mean(-opening)) if opening.size else 0.0,
+    }
+
+
+def _aggregate_game_stats(stats_list):
+    """把一批单局指标聚合成 swanlab game/* 键（空列表 → 空 dict）。
+
+    键名即 swanlab 键名（game/ 前缀与 td/ 同款分组）；console 行也复用它。
+    """
+    if not stats_list:
+        return {}
+    keys = ("moves", "pass_rate", "black_win_rate",
+            "value_mse", "open_neglogq")
+    out = {}
+    for k in keys:
+        out["game/" + k] = float(np.mean([s[k] for s in stats_list]))
+    return out
+
+
 def _process_game_data(game_data, score, bs, n_actions, buffer, args):
     """处理一局自对弈数据（TD 价值标签 + 对称增强 ×aug_mult），加入 buffer。
 
@@ -404,6 +474,11 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
     倍数 n 取 augment8 输出的**前 n 个 D4 变换**（god's identity t=0 恒含，
     t=4 是镜像——前 1 个 = 不含任何翻转的弱增强）。1 = 每手只存原变换（等价
     no_augment=1 但走同一路径）。训练吞吐 vs 数据余量的实验旋钮。
+
+    B1（2026-11-14）：返回单局质量指标 dict（game_quality_stats）——增强与
+    TD 都不改变它，所以在动 buffer 前算好、出口原样返回。调用方此前忽略
+    返回值（None），升级后攒列表交给 _log_iter_metrics 上报；忽略返回值的
+    旧调用方不受影响。
     """
     if game_data and len(game_data[0]) != 8:
         raise ValueError(
@@ -421,6 +496,8 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
         raise ValueError(f'--aug-mult 应在 1..8，实得 {aug_mult}')
     players = np.asarray([row[3] for row in game_data])
     v_collect = np.asarray([row[5] for row in game_data])
+    # B1：单局质量指标只依赖采集行本身，在动 buffer 前算好（增强/TD 不影响）
+    stats = game_quality_stats(game_data, score, n_actions)
     # B1：SamplePool 在场时按「一局的全部行」聚集后一次 add_rows —— 写入端
     # 从「逐行 append 小对象」变成「每局一次连续写」；list 模式行为逐位不变。
     _pool_rows = [] if hasattr(buffer, 'add_rows') else None
@@ -469,3 +546,4 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
                         buffer.append(_row)
     if _pool_rows is not None:
         buffer.add_rows(_pool_rows)
+    return stats

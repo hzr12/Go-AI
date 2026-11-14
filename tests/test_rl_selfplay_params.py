@@ -51,15 +51,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import scripts.selfplay_train as st
 
 
-# argparse 默认盘（selfplay_train.py 里 main() 的 add_argument 块）。bs=9 取
-# --board-size 默认。行号故意不写进注释：文件一改就漂。
-_BS = 9
+# argparse 默认盘（selfplay_train.py 里 main() 的 add_argument 块）。bs=19 取
+# --board-size 默认（B1：纯 19×19 方向）。行号故意不写进注释：文件一改就漂。
+_BS = 19
 
 # brief 的取值表 —— **独立真相源**（不是从实现反推的）。
 # 真实 argparse 默认值下，两条路径都应产出这一份 kwargs。
 _SPEC_TABLE = {
-    'board_size': 9,
-    'max_moves': 3 * 9 * 9,          # --max-moves 默认 None → 3*bs*bs
+    'board_size': 19,
+    'max_moves': 640,                # --max-moves 默认 640（B1：防劫循环/僵局烧采集）
     'temperature': 1.0,
     # A1：--temp-end 默认 0.1 = 修复前硬编码的衰减终点
     'temp_end': 0.1,
@@ -302,8 +302,10 @@ def test_archived_search_args_are_kept_but_inert():
 
 
 def test_max_moves_fallback():
-    """--max-moves 默认 None → 3*bs*bs；显式 N → N。bs 取自入参而非 args。"""
-    assert st._selfplay_kwargs(_real_args(), _BS)['max_moves'] == 3 * _BS * _BS
+    """--max-moves 默认 640（B1）；显式 None → 3*bs*bs 旧行为；显式 N → N。
+
+    bs 取自入参而非 args。"""
+    assert st._selfplay_kwargs(_real_args(), _BS)['max_moves'] == 640
     assert st._selfplay_kwargs(_real_args(max_moves=None), 19)['max_moves'] == 3 * 19 * 19, \
         'bs 必须取入参（串行传 ai.board_size），不是 args.board_size'
     assert st._selfplay_kwargs(_real_args(max_moves=123), _BS)['max_moves'] == 123
@@ -333,11 +335,11 @@ _NO_DEFAULT = object()
 _EXPECTED_PARAM_SURFACE = (
     # ---- 训练 / 生成主参数 ----
     ('--model', 'str', None),
-    ('--board-size', 'int', 9),
+    ('--board-size', 'int', 19),
     ('--iters', 'int', 5),
     ('--games', 'int', 4),
     ('--sims', 'int', 400),
-    ('--max-moves', 'int', None),
+    ('--max-moves', 'int', 640),
     ('--temperature', 'float', 1.0),
     # A1（2026-11-08）：温度衰减终点（策略净 temp_init→temp_end 可传参）
     ('--temp-end', 'float', 0.1),
@@ -374,9 +376,9 @@ _EXPECTED_PARAM_SURFACE = (
     ('--use-sample-pool', 'int', 0),
     ('--out', 'str', 'models/az'),
     ('--save-every', 'int', 1),
-    # A2（2026-11-08）：win-rate gate（默认关闭，行为不变）
-    ('--gate-eval-games', 'int', 0),
-    ('--gate-eval-every', 'int', 5),
+    # A2（2026-11-08）：win-rate gate（B1 默认开启：200 局 / 每 2 轮）
+    ('--gate-eval-games', 'int', 200),
+    ('--gate-eval-every', 'int', 2),
     ('--gate-threshold', 'float', 0.55),
     ('--parallel-games', 'int', 8),
     ('--onnx-model', 'str', None),
@@ -432,9 +434,9 @@ _MCTS_PARAMS_TO_DELETE = 19
 _EXPERIMENT_NEW_PARAMS = (
     # A1（2026-11-08）：温度衰减终点（policy 净 temp_init→temp_end 可传参）
     ('--temp-end', 'float', 0.1),
-    # A2（2026-11-08）：win-rate gate（默认关闭，行为不变）
-    ('--gate-eval-games', 'int', 0),
-    ('--gate-eval-every', 'int', 5),
+    # A2（2026-11-08）：win-rate gate（B1 默认开启：200 局 / 每 2 轮）
+    ('--gate-eval-games', 'int', 200),
+    ('--gate-eval-every', 'int', 2),
     ('--gate-threshold', 'float', 0.55),
     # A5（2026-11-08）：worker 推理设备（默认 cpu，GPU 留给主进程训练）
     ('--worker-device', None, 'cpu'),
