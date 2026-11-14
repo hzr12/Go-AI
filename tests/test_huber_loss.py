@@ -1672,6 +1672,13 @@ def test_no_new_cli_params():
         #   1D 参数走 AdamW，见 src/training/muon.py）。新增 flag 是唯一
         #   不改默认语义的接法，故在此留痕。
         '--optimizer',
+        # ---- 2026-11-14 新增 1 个（用户新指令：特征计算热点编译化+GPU）----
+        # `--feature-backend`：numpy（默认，行为逐位不变）/ tensor（V7 的
+        #   22 通道在 torch 设备上算，ladder 仍走 numba CPU；仅同步路径生效，
+        #   worker 是 fork 出来的不能碰设备；任何异常自动回退 numpy，见
+        #   src/features/v7_tensor.py 与 batches.v7_batch_sync_tensor）。
+        #   默认 numpy ⇒ 默认路径逐位不变，故在此留痕。
+        '--feature-backend',
     }
     got = set(kw)
     assert got == expected, (
@@ -1685,11 +1692,14 @@ def test_no_new_cli_params():
     #        − 2026-10-18 删掉的 5 个注意力/EMA 开关
     #        + 2026-11-05 新增 1 个 --optimizer（用户新指令：更换优化器为
     #          Muon；adamw 默认不变，见上方登记）
-    #        ⇒ 65
-    assert len(expected) == 65, (
-        f'冻结的基线本身变了：{len(expected)} != 65'
+    #        + 2026-11-14 新增 1 个 --feature-backend（用户新指令：特征计算
+    #          热点编译化+GPU；numpy 默认不变，见上方登记）
+    #        ⇒ 66
+    assert len(expected) == 66, (
+        f'冻结的基线本身变了：{len(expected)} != 66'
         f'（69 − 2026-10-18 删掉的 5 个：--use-ema / --flash-attn / --attn-online'
-        f' / --use-sdpa / --attn-query-chunk + 2026-11-05 新增 1 个 --optimizer）')
+        f' / --use-sdpa / --attn-query-chunk + 2026-11-05 新增 1 个 --optimizer'
+        f' + 2026-11-14 新增 1 个 --feature-backend）')
     # 特别地：L2 系数不许有独立参数，label smoothing 也不许有第二个旋钮
     for banned in ('--l2-coef', '--l2-weight', '--weight-decay-l2',
                    '--l2-report', '--label-smoothing-ce'):

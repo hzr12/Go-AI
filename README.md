@@ -93,6 +93,25 @@ ko 规则、计分制度、tax、encore、`passWouldEndPhase`、komi 奇偶三�
 现有单盘基线 1.78 ms ⇒ **1.7× 余量**。贵的是 `iterLadders`（3 块盘面）与
 `calculateArea`（1 块）。
 
+**两条特征加速路径（2026-11-14，指令「编译化+GPU特征，不可用回退CPU」）**：
+
+1. **numba 编译化**（默认启用，热点 `iterLadders` 占特征耗时 99%）：
+   `src/features/v7_ladders_fast.py` 是 `ladder_channels` 的 numba @njit
+   逐位等价移植（派生式查询替代增量块表；DFS 预算/劫法/双劫特例等上游语义
+   逐字保留）。`v7_ladders.ladder_channels` 分派：优先编译版，`KT_NO_NUMBA=1`
+   或编译/运行异常自动回退纯 Python。基准（B=128 随机中盘，3 次取最优）：
+   纯 Python 835 行/s → numba **14,811 行/s（17.7×）**；随机/真实盘面逐位
+   对拍 + stdata oracle 见 `tests/test_v7_ladders.py`（25 项）。
+2. **GPU 张量特征**（`--feature-backend tensor`，默认 numpy 逐位不变）：
+   `src/features/v7_tensor.py` 用设备无关 torch 实现 22 通道（气桶/ko/历史/
+   Benson 区域张量化；ladder 仍走 numba CPU）+ 19 维全局；同步路径
+   （`--prefetch-workers <=1`）经 `batches.v7_batch_sync_tensor` 在训练设备上
+   算特征，主循环 `torch.is_tensor` 分流跳过 H2D。预取 worker 是 fork 出来的、
+   不能碰设备上下文（fork-order 硬约束），**永远 numpy+numba**；packed 数据集
+   （`spatial_packed` 预算好）不受影响、始终直读。任何异常回退 numpy（只告警
+   一次）。对拍：随机 185/185 + 真实 npz 6/6 逐位一致；本机 CPU 张量版比
+   numpy 版慢 ~2×（逐 op 开销），价值在真 GPU（云端验证）。
+
 ### 2.3 模型层
 
 **A→B→C 三段共用同一个模型**：`NbtTfNet`（22 输入通道 + 19 全局特征），

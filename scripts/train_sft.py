@@ -115,7 +115,7 @@ from src.training.batches import (
     _prefetch_worker_init, _rebind_futurepos_mmap, _sidecar_kwargs, _v7_labels_and_moves,
     _v7_row_gather, _worker_dataset, attach_soft_index, load_dataset, load_from_path,
     load_games_sidecar, narrow_to_soft_rows, split_train_eval_by_game, v7_batch_features,
-    v7_batch_sync, v7_loss_labels, v7_to_device,
+    v7_batch_sync, v7_batch_sync_tensor, v7_loss_labels, v7_to_device,
 )
 from src.training.trainer import (
     _AsyncSnapshotWriter, _SafeguardedSwanlab, _auto_select_device, _clone_to_cpu,
@@ -1859,6 +1859,15 @@ def main():
                         ' 与 --soft-index 互斥：V7 的 policy 目标走 '
                         '`policy_player`（人类 one-hot），软标签是段 2 的口径，'
                         '两条都开会静默互相覆盖 —— 给了就报错。')
+    ap.add_argument('--feature-backend', choices=('numpy', 'tensor'),
+                    default='numpy',
+                    help='V7 22 通道特征的计算后端。**仅 --prefetch-workers <=1 '
+                        '的同步路径生效**：预取 worker 是 fork 出来的，不能碰'
+                        '设备上下文（fork-order 硬约束），永远 numpy+numba。'
+                        'tensor=22 通道在 torch 设备上算（气/死活/历史/劫平面'
+                        '张量化，ladder 仍走 numba CPU）；任何异常自动回退 '
+                        'numpy（只告警一次）。packed 数据集（spatial_packed '
+                        '预算好）不受影响，始终直读。')
     args = ap.parse_args()
     if args.v7 != 1:
         ap.error('12 通道 SE 模型已删除，只支持 --v7 1')
@@ -1904,6 +1913,10 @@ def main():
     # 理由与上面 A4 那一段完全一样：等到第一个 batch 才炸，代价是先花几分钟把
     # 12.3 GB 灌进内存。四条约束逐条对应下面代码里的一个硬假设。
     _v7_on = True
+    _feat_backend = getattr(args, 'feature_backend', 'numpy')
+    if _feat_backend == 'tensor':
+        logger.info("[v7] 特征后端=tensor（仅同步路径生效；worker 预取路径"
+                    "始终 numpy+numba）")
     if _v7_on:
         if args.board_size != V7_BOARD_SIZE:
             # 不是「警告后继续」：`KataGoV7Loss.forward` 里 `n_sq = 19 * 19` 与
@@ -2784,12 +2797,23 @@ def main():
                         if nxt < n_batches:
                             pf.submit(perm[nxt * bs:(nxt + 1) * bs])
                         _sp_np, _gl_np, _mv_np, lbl, _tf_np = pf.next(device=device)
+                    elif _feat_backend == 'tensor':
+                        # --feature-backend tensor：22 通道直接在设备上算好
+                        #（任何异常已在 v7_batch_sync_tensor 内回退成 numpy，
+                        # torch.is_tensor 分流见下）。
+                        _sp_np, _gl_np, _mv_np, lbl, _tf_np = v7_batch_sync_tensor(
+                            dataset, sel, device)
                     else:
                         _sp_np, _gl_np, _mv_np, lbl, _tf_np = v7_batch_sync(
                             dataset, sel, device)
                     _in32 = (amp_dtype == torch.float32)
-                    state = v7_to_device(_sp_np, device, amp_dtype,
-                                        pin=(_backend == 'cuda'))
+                    if torch.is_tensor(_sp_np):
+                        # 张量路径已在设备上；对齐 v7_to_device 的浮点语义：
+                        # 全精度才升 fp32，AMP（fp16/bf16）保持 planes 原样。
+                        state = _sp_np.float() if _in32 else _sp_np
+                    else:
+                        state = v7_to_device(_sp_np, device, amp_dtype,
+                                            pin=(_backend == 'cuda'))
                     # GPU 8 路对称增强：raw spatial H2D 后在加速器上施加，与前后向重叠，
                     # 不再占 dataloader worker 的 CPU。tforms 与 moves/labels 同源。
                     _tf_t = torch.as_tensor(
@@ -2800,8 +2824,11 @@ def main():
                     # 卷积拿到 channels_last 权重 + NCHW 输入，每次卷积都白搬一次。
                     if use_channels_last:
                         state = _to_nhwc(state)
-                    gl = v7_to_device(_gl_np, device, amp_dtype,
-                                    pin=(_backend == 'cuda'))
+                    if torch.is_tensor(_gl_np):
+                        gl = _gl_np.float() if _in32 else _gl_np
+                    else:
+                        gl = v7_to_device(_gl_np, device, amp_dtype,
+                                        pin=(_backend == 'cuda'))
                     # 与 state/gl 同口径：moves 也是 pageable numpy，CUDA 上必须
                     # 先 pin_memory 再非阻塞 H2D，否则和标签那处一样会
                     # `misaligned address`（见 _labels_dict_to_tensors 处注释）。

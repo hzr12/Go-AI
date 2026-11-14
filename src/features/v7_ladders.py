@@ -89,7 +89,16 @@ ko 只在这一个分支上有影响）。
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
+
+try:
+    from src.features.v7_ladders_fast import ladder_channels_fast as _ladder_channels_fast
+    _HAS_LADDER_FAST = True
+except Exception:
+    _ladder_channels_fast = None
+    _HAS_LADDER_FAST = False
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -954,6 +963,10 @@ def ladder_channels(boards, to_play, prev_board=None, prev_prev_board=None,
                     ko=None):
     """给定当前盘 + 前一手盘 + 前二手盘，产出 ch14/15/16/17。
 
+    默认使用 numba 编译版（``v7_ladders_fast``）做同语义加速；设置环境变量
+    ``KT_NO_NUMBA=1``（或任意非 0/false/no 值）或 fast 路径不可用/运行失败时
+    自动回退本文件的纯 Python 实现。
+
     Args:
         boards: ``(B,19,19)`` int8，取值 −1/0/1（−1 = 白 / +1 = 黑）。
         to_play: ``(B,)`` int8 ±1，轮到谁落子（``+1`` = 黑先行）。
@@ -985,6 +998,15 @@ def ladder_channels(boards, to_play, prev_board=None, prev_prev_board=None,
         >>> ch = ladder_channels(boards, to_play)          # ch[:,0]==ch[:,1]==ch[:,2]
         >>> ch = ladder_channels(boards, to_play, prev)    # 仅 ch16 == ch15
     """
+    if _HAS_LADDER_FAST and _ladder_channels_fast is not None:
+        _no_numba = os.getenv('KT_NO_NUMBA', '0').strip().lower()
+        if _no_numba not in ('1', 'true', 'yes', 'on'):
+            try:
+                return _ladder_channels_fast(
+                    boards, to_play, prev_board, prev_prev_board, ko=ko)
+            except Exception:
+                pass
+
     b = np.asarray(boards, dtype=np.int8)
     if b.ndim != 3 or b.shape[1] != b.shape[2]:
         raise ValueError(f'boards 形状不符：{b.shape}，期望 (B,19,19)')

@@ -731,6 +731,63 @@ def v7_batch_sync(dataset, idxs, device=None, *, rng=None, augment=True):
     # （与前后向重叠）。tforms 与 moves/labels 同源，输入/标签仍一致。
     return sp, gl, moves, lbl, tforms
 
+_V7_TENSOR_FALLBACK_LOGGED = False
+
+
+def v7_batch_sync_tensor(dataset, idxs, device=None, *, rng=None,
+                         augment=True, rules_flags=0):
+    """同步取一个 V7 batch，22 通道特征走**张量路径**（`--feature-backend tensor`）。
+
+    与 :func:`v7_batch_sync` **同形**返回 ``(spatial, gl, moves, lbl, tforms)``，
+    但前两项是**已在 `device` 上**的 torch 张量（fp16）——主循环用
+    ``torch.is_tensor(spatial)`` 判别后跳过 `v7_to_device`（对齐其浮点语义：
+    全精度才升 fp32）。moves/labels/tforms 与 numpy 路径**同源同形**（同一份
+    `tforms` 同时喂特征与标签，`_v7_labels_and_moves` 的口径不变）。
+
+    **packed 数据集不走张量**：`V7PackedDataset` 的 22 通道是离线预算好的位
+    打包平面，重算只会更慢（`v7_batch_features` 的 docstring 写明贵一个量级），
+    检测到 `sample_spatial` 直接走 numpy 路径原样返回。
+
+    **回退链**：非 packed 路径上任何异常（torch 不可用 / 内核 bug / 输入形态
+    未覆盖）都回落到 :func:`v7_batch_features` 的 numpy 结果，只告警一次
+    （每进程一条日志，训练循环里刷屏比慢更糟）。
+    """
+    idxs = np.asarray(idxs, dtype=np.int64)
+    if rng is None:
+        rng = np.random.default_rng()
+    tforms = (rng.integers(0, 8, size=idxs.size) if augment
+            else np.zeros(idxs.size, dtype=np.int64))
+    moves, lbl = _v7_labels_and_moves(dataset, idxs, tforms)
+    if hasattr(dataset, 'sample_spatial'):
+        sp, gl = v7_batch_features(dataset, idxs)
+        return sp, gl, moves, lbl, tforms
+
+    global _V7_TENSOR_FALLBACK_LOGGED
+    try:
+        src = dataset.boards
+        g = _v7_row_gather(dataset, idxs, src)
+        my = np.asarray(dataset.my_hist)[idxs]
+        op = np.asarray(dataset.op_hist)[idxs]
+        tp = np.asarray(dataset.to_play)[idxs]
+        ko = np.asarray(dataset.ko)[idxs]
+        b_now = np.asarray(src)[idxs]
+        from src.features.v7_tensor import v7_features_tensor
+        sp, gl = v7_features_tensor(
+            b_now, tp, ko, my, op,
+            prev_board=g.boards[-1], prev_prev_board=g.boards[-2],
+            rules_flags=rules_flags,
+            prev_valid=g.valid[-1], prev_prev_valid=g.valid[-2],
+            board_area=V7_BOARD_SIZE * V7_BOARD_SIZE, device=device)
+        return sp, gl, moves, lbl, tforms
+    except Exception as exc:  # noqa: BLE001 —— 回退链入口，故意宽
+        if not _V7_TENSOR_FALLBACK_LOGGED:
+            _V7_TENSOR_FALLBACK_LOGGED = True
+            print(f'[v7-tensor] 张量特征路径不可用，回退 numpy：{exc!r}',
+                  flush=True)
+        sp, gl = v7_batch_features(dataset, idxs)
+        return sp, gl, moves, lbl, tforms
+
+
 def v7_to_device(x, device, amp_dtype, *, pin=False):
     """V7 输入的 H2D：AMP 下保持 planes 的 **fp16**，全精度才升 fp32。
 
