@@ -353,3 +353,80 @@ if __name__ == "__main__":
     _process_game_data_regression()
     test_apply_symmetry_batch_consistency()
     print("\nAll TD learning tests passed.")
+
+# --------------------------------------------------------------------------- #
+# B3（2026-11-14）：分差 value 标签（score_mix / score_margin）
+# --------------------------------------------------------------------------- #
+
+def test_score_mix_zero_bitwise_identical():
+    """score_mix=0（默认）必须与不传参逐位一致——旧行为回归保证。"""
+    players = np.array([1, -1, 1])
+    rvs = np.array([0.4, -0.3, 0.7])
+    for score in (-30.5, 0.0, 6.5, 40.0):
+        for t in range(3):
+            for td in (False, True):
+                base = compute_td_target(players, rvs, score, t,
+                                         td, 2, 0.2, 0.9)
+                mixed = compute_td_target(players, rvs, score, t,
+                                          td, 2, 0.2, 0.9,
+                                          score_mix=0.0, score_margin=20.0)
+                assert base == mixed, (score, t, td, base, mixed)
+    print("PASS score_mix=0 与旧行为逐位一致")
+
+
+def test_score_mix_pure_margin_target():
+    """score_mix=1、td 关 → z 恰为 tanh(分差·player/margin) 的位置软化。"""
+    n_total = 3
+    players = np.array([1, -1, 1])
+    rvs = np.array([0.0, 0.0, 0.0])
+    score, margin = 6.5, 20.0
+    for t in range(n_total):
+        z, z_raw, _ = compute_td_target(players, rvs, score, t,
+                                        False, 3, 0.2, 0.9,
+                                        score_mix=1.0, score_margin=margin)
+        expect_raw = float(np.tanh(score * players[t] / margin))
+        assert abs(z_raw - expect_raw) < 1e-12, (t, z_raw, expect_raw)
+        T = max(n_total - 1, 1)
+        expect_z = float(np.tanh(expect_raw * (0.3 + 0.7 * (t / T))))
+        assert abs(z - expect_z) < 1e-12, (t, z, expect_z)
+    print("PASS score_mix=1 纯分差目标（tanh 刻度精确）")
+
+
+def test_score_mix_blend_linear_and_direction_preserved():
+    """mix 线性混合 z_raw；方向仍由胜负决定（score 符号）。"""
+    players = np.array([1, -1])
+    rvs = np.array([0.0, 0.0])
+    score = 25.0   # 黑胜 25 目
+    for t, player in enumerate(players):
+        base_raw = _z_raw_for(score, player)
+        for mix in (0.25, 0.5, 0.75):
+            _, z_raw, _ = compute_td_target(players, rvs, score, t,
+                                            False, 3, 0.2, 0.9,
+                                            score_mix=mix, score_margin=20.0)
+            expect = (1.0 - mix) * base_raw + mix * float(
+                np.tanh(score * player / 20.0))
+            assert abs(z_raw - expect) < 1e-12, (t, mix, z_raw, expect)
+            # 方向不变：黑白视角的符号与纯胜负一致
+            assert z_raw * base_raw > 0, (t, mix, z_raw, base_raw)
+    print("PASS 分差混合线性 + 方向保持")
+
+
+def test_score_mix_margin_monotone():
+    """margin 越小分差信号越强（|z_raw| 单调不增于 margin 增大）。"""
+    players = np.array([1])
+    rvs = np.array([0.0])
+    score = 12.0
+    prev = None
+    for margin in (5.0, 10.0, 20.0, 40.0, 100.0):
+        _, z_raw, _ = compute_td_target(players, rvs, score, 0,
+                                        False, 3, 0.2, 0.9,
+                                        score_mix=1.0, score_margin=margin)
+        if prev is not None:
+            assert abs(z_raw) <= prev + 1e-12, (margin, z_raw, prev)
+        prev = abs(z_raw)
+    # score=0（平局）→ 分差项为 0，任何 mix 下 z_raw 都回到三态 0
+    _, z_raw0, _ = compute_td_target(players, rvs, 0.0, 0,
+                                     False, 3, 0.2, 0.9,
+                                     score_mix=0.7, score_margin=20.0)
+    assert z_raw0 == 0.0
+    print("PASS margin 单调 + 平局归零")

@@ -18,16 +18,23 @@ from .rollout import augment8
 # TD (C+E) 价值标签
 # --------------------------------------------------------------------------- #
 def compute_td_target(players, root_values, score, t,
-                      td, td_steps, td_alpha_init, td_alpha_end):
+                      td, td_steps, td_alpha_init, td_alpha_end,
+                      score_mix=0.0, score_margin=20.0):
     """计算数据下标 t 处的价值标签 z（纯函数，selfplay/async 两处共享）。
 
     players:     (n_total,) 每个数据位置执子方（±1）
     root_values: (n_total,) 每个数据位置 MCTS 根价值（该位置 to_play 视角）
     score:       终局分（黑-白，>0 黑胜）
     t:           当前数据下标
+    score_mix:   B3 分差 value 混合比（默认 0=纯胜负三态，旧行为逐位不变）
+    score_margin: 分差刻度（目数）；score/margin 进 tanh
 
     返回 (z, z_raw, alpha)：
-      z_raw  = 终局胜负（t 处 player 视角, ±1/0）
+      z_raw  = 终局胜负（t 处 player 视角, ±1/0）；score_mix>0 时按
+               tanh(score·player/score_margin) 线性混合成「分差梯度」目标
+               ——z_raw 三态只有赢/输/平，小胜大胜同标签；混入分差后
+               19 路小胜 6.5 目 ≈ 0.31、大胜 40 目 ≈ 0.96（margin=20），
+               胜负方向由 score 符号保证不变，mix 只改「赢多少」的刻度
       r_soft = 旧位置软化标签 tanh(z_raw·(0.3+0.7·t/T))
       td 关闭 → z = r_soft（与旧公式逐位一致，回归保证）
       td 开启 → v_td = sign·root_values[t+td_steps]（越界回退 z_raw；sign 按
@@ -43,6 +50,13 @@ def compute_td_target(players, root_values, score, t,
         z_raw = -1.0 if player == 1 else 1.0
     else:
         z_raw = 0.0
+    # B3（2026-11-14）：分差 value 标签。score·player = to_play 视角的终局
+    # 分差（黑 +score / 白 −score），tanh 压回 (-1,1) 后与三态 z_raw 线性
+    # 混合；score=0 时 z_margin=0 与 z_raw=0 一致，无平局特判。
+    _sm = float(score_mix)
+    if _sm > 0.0:
+        z_margin = float(np.tanh(score * player / float(score_margin)))
+        z_raw = (1.0 - _sm) * z_raw + _sm * z_margin
     T = max(n_total - 1, 1)
     r_soft = float(np.tanh(z_raw * (0.3 + 0.7 * (t / T))))
     if not td:
@@ -508,7 +522,9 @@ def _process_game_data(game_data, score, bs, n_actions, buffer, args):
         # （compute_td_target 仍按 root_values 收），只是数据源换了。
         z, _z_raw, _alpha = compute_td_target(
             players, v_collect, score, mc_idx,
-            td, td_steps, td_ai, td_ae)
+            td, td_steps, td_ai, td_ae,
+            score_mix=float(getattr(args, 'score_value_mix', 0.0)),
+            score_margin=float(getattr(args, 'score_value_margin', 20.0)))
         v_old = float(v_collect[mc_idx])
         if isinstance(planes, tuple):
             # V7: (spatial, global)。增强只作用于 spatial（贴目/规则是 D4 不变的

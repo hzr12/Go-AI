@@ -561,7 +561,22 @@ def train_epochs(ai, buffer, args, device):
     ]
     # C3: 首轮创建 optimizer/scaler 并缓存到 ai，后续迭代复用
     if getattr(ai, '_opt', None) is None:
-        ai._opt = torch.optim.AdamW(opt_groups)
+        # B3（2026-11-14）：--optimizer {adamw,muon}。默认 adamw = 旧行为逐位
+        # 不变。muon 走 src/training/muon.py 的混合优化器：2D 与 conv（4D 共享
+        # 存储 2D 视图）进 Muon、1D（norm/bias）进 AdamW，且它自带 state_dict
+        # 的 hybrid 格式 —— 从 AdamW 存档切过去会抛 ValueError 被下面的
+        # load_state_dict 兜住，干净地按新初始化继续（换优化器不该硬失败）。
+        _opt_kind = str(getattr(args, 'optimizer', 'adamw') or 'adamw').lower()
+        if _opt_kind == 'muon':
+            from src.training.muon import build_muon
+            ai._opt, _opt_mode = build_muon(opt_groups, device_prefix)
+            # 只在**首次构造**打印一次（同下方的 optimizer 状态恢复日志）；
+            # train_epochs 里没有 logger / is_main，别为一行日志加参数。
+            print(f'[selfplay] 优化器：{_opt_mode}（--optimizer muon，'
+                  f'lr={args.lr}，value_lr_mult={args.value_lr_mult}）',
+                  flush=True)
+        else:
+            ai._opt = torch.optim.AdamW(opt_groups)
         # C3：checkpoint 恢复的 optimizer 状态（动量/二阶矩）——必须在第一
         # 次 step 前灌入，否则断点续训的 Adam 从零动量重启（首步突跳）。
         _saved_opt = getattr(ai, '_rl_restore_optimizer', None)
@@ -987,6 +1002,18 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--value-lr-mult", type=float, default=0.5,
                     help="value head 学习率倍率")
+    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw",
+                    help="优化器（B3）：muon=Muon+AdamW 混合（2D/conv 进 Muon、"
+                         "1D norm/bias 进 AdamW，lr 语义与 AdamW 对齐）；"
+                         "从 AdamW 存档切到 muon 时 optimizer 状态不兼容会"
+                         "按新初始化干净续训")
+    ap.add_argument("--score-value-mix", type=float, default=0.0,
+                    help="分差 value 标签混合比（B3，默认 0=纯胜负三态目标）。"
+                         ">0 时终局标签按 tanh(分差·执子方/margin) 混入，"
+                         "小胜大胜分档；方向仍由胜负决定。云端建议 0.3-0.5")
+    ap.add_argument("--score-value-margin", type=float, default=20.0,
+                    help="分差刻度（目数）：score/margin 进 tanh；19 路建议 20，"
+                         "9 路建议 10")
     ap.add_argument("--expand-topk", type=int, default=64,
                     help="MCTS 展开候选截断（CPU 推荐 32-64）")
     ap.add_argument("--expand-chunk", type=int, default=0,

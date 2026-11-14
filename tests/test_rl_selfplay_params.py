@@ -355,6 +355,10 @@ _EXPECTED_PARAM_SURFACE = (
     ('--temp-moves', 'int', 0),
     ('--root-noise', 'float', 0.0),
     ('--mix-end', 'float', -1.0),
+    # ---- 2026-11-14 B3：优化器 + 分差 value 标签 ----
+    ('--optimizer', None, 'adamw'),
+    ('--score-value-mix', 'float', 0.0),
+    ('--score-value-margin', 'float', 20.0),
     # ---- 2026-09-30 去 MCTS：新增 5 个 N 步 minimax 推演参数 ----
     ('--lookahead-depth', 'int', 2),
     ('--lookahead-topk', 'int', 12),
@@ -468,6 +472,14 @@ _B2_NEW_PARAMS = (
     ('--mix-end', 'float', -1.0),
 )
 
+#: B3（2026-11-14）优化器 + 分差 value 标签：默认值全部等于旧行为
+#: （adamw / mix 0 / margin 20），不传任何新旗的自对弈与改造前逐位一致。
+_B3_NEW_PARAMS = (
+    ('--optimizer', None, 'adamw'),
+    ('--score-value-mix', 'float', 0.0),
+    ('--score-value-margin', 'float', 20.0),
+)
+
 
 def _real_param_surface():
     """从 main() 源码 AST 抽出 [(flag, type, default, help)]，按源码行号排序。
@@ -525,8 +537,9 @@ def test_param_surface_matches_itemised_list_exactly():
                        f'路线图 D11 只允许 P3.0 +3 个参数，不许顺手多加')
     assert not wrong, (f'这些参数的 type/default 与清单不符（实为 type, default, 期望）: '
                        f'{wrong}')
-    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 71, \
-        f'参数面应恰好 71 项（68 + 2026-11-14 B2 加 3 个采集质量参数），实为 {len(surface)}'
+    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 74, \
+        (f'参数面应恰好 74 项（68 + B2 加 3 个采集质量参数 + B3 加 3 个'
+         f'优化器/分差标签参数），实为 {len(surface)}')
 
 
 def test_delta_is_exactly_three_ppo_kl_params():
@@ -552,7 +565,7 @@ def test_delta_is_exactly_three_ppo_kl_params():
     surface = _surface_by_flag()
     before = (set(_EXPECTED_PARAM_SURFACE) - set(_P3_0_NEW_PARAMS)
               - set(_LOOKAHEAD_NEW_PARAMS) - set(_EXPERIMENT_NEW_PARAMS)
-              - set(_B2_NEW_PARAMS))
+              - set(_B2_NEW_PARAMS) - set(_B3_NEW_PARAMS))
     assert len(before) == 51, f'P3.0 前的基线应是 51 项，实为 {len(before)}'
     for flag, type_name, default in _P3_0_NEW_PARAMS:
         got = surface.get(flag, (None, _NO_DEFAULT))
@@ -576,9 +589,14 @@ def test_delta_is_exactly_three_ppo_kl_params():
         assert (got[0], got[1]) == (type_name, default), \
             f'{flag} 实为 type={got[0]} default={got[1]}，' \
             f'期望 type={type_name} default={default}'
-    assert len(surface) - len(before) == 20, \
+    for flag, type_name, default in _B3_NEW_PARAMS:
+        got = surface.get(flag, (None, _NO_DEFAULT))
+        assert (got[0], got[1]) == (type_name, default), \
+            f'{flag} 实为 type={got[0]} default={got[1]}，' \
+            f'期望 type={type_name} default={default}'
+    assert len(surface) - len(before) == 23, \
         (f'增量应是 3 个 PPO/KL + 6 个推演/权重参数 + 8 个 2026-11-08 实验参数'
-         f' + 3 个 2026-11-14 B2 采集质量参数'
+         f' + 3 个 2026-11-14 B2 采集质量参数 + 3 个 B3 优化器/分差标签参数'
          f'（{len(surface)} - {len(before)}）')
     assert not {f for f, _, _ in before} - set(surface), \
         '不允许删任何既有参数（MCTS 参数按 D1 保留定义、只归档）'

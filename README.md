@@ -19,7 +19,7 @@
 - [2. 架构：数据 → 特征 → 模型 → 训练 → 推理](#2-架构数据--特征--模型--训练--推理)
 - [3. 三条流与三个训练段](#3-三条流与三个训练段)
 - [4. 当前进度](#4-当前进度)
-- [4.1 自对弈（RL）方向与采集质量：2026-11-14 B1/B2](#41-自对弈rl方向与采集质量2026-11-14-b1b2)
+- [4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B4](#41-自对弈rl方向与采集质量2026-11-14-b1b4)
 - [5. 会静默出错的 10 个坑](#5-会静默出错的-10-个坑)
 - [6. 关键决策与理由](#6-关键决策与理由)
 - [7. 已知限制](#7-已知限制)
@@ -364,7 +364,7 @@ scale。没有这道闸门时，「训练死了但还在跑」—— 除 `loss=n
 | RL（段外） | ✅ 可跑 | 但 MCTS 已归档，采集走 lookahead |
 | NPU 融合注意力探针 | — 已废弃 | NPU 支持已移除（详见 [§7](#7-已知限制) 条目 10） |
 
-### 4.1 自对弈（RL）方向与采集质量：2026-11-14 B1/B2
+### 4.1 自对弈（RL）方向与采集质量：2026-11-14 B1–B4
 
 两批改动合起来回答一个问题：**纯 19 路自对弈怎么才能练出东西**。默认值一律
 取「19 路 + 可观测 + 采集质量优先」，但每条都留了把旧行为拨回来的旋钮。
@@ -419,6 +419,56 @@ scale。没有这道闸门时，「训练死了但还在跑」—— 除 `loss=n
 测试：`tests/test_selfplay_dashboard.py`（10 项，五指标手算对拍 + swanlab 注入
 且既有键不丢）、`tests/test_rl_b2_sampling.py`（16 项，温度视界/开局噪声/mix
 课程/解析口径边界）。
+
+#### B3：优化器 + 分差 value 标签（2026-11-14 下午）
+
+| 参数 | 默认 | 语义 | 旧行为回退 |
+| --- | --- | --- | --- |
+| `--optimizer` | `adamw` | `muon` = Muon+AdamW 混合（2D 与 conv 4D 共享存储 2D 视图进 Muon，1D norm/bias 进 AdamW；`--lr` 语义与 AdamW 对齐，`adjust_lr_fn='match_rms_adamw'`） | 默认 AdamW 逐位不变 |
+| `--score-value-mix` | 0.0 | 终局标签混入分差梯度：`z_raw ← (1−m)·z_raw + m·tanh(score·player/margin)`；胜负方向不变，只改「赢多少」的刻度 | `0` = 纯胜负三态（逐位不变） |
+| `--score-value-margin` | 20.0 | 分差刻度（目数）：19 路 6.5 目小胜 ≈ 0.31、40 目大胜 ≈ 0.96 | 9 路建议 10 |
+
+为什么：无搜索自弈里 value 头是唯一价值源，而旧 `z_raw` 只有 ±1/0 三态——
+半目险胜和 40 目屠龙给 value 头的监督完全一样，value 校准（仪表盘
+`game/value_mse`）学不出「赢多少」。分差标签让 TD 回归目标带上优势刻度，
+value_mse 应随之下降。混合在 `z_raw` 上做（`compute_td_target`，TD 开/关、
+越界回退两条路径都吃到同一刻度），`score=0` 平局时分差项自然为 0，无需特判。
+
+Muon 注意：从 AdamW 存档切 `--optimizer muon` 续训时 optimizer 状态格式不兼容
+（hybrid 格式校验），C3 恢复路径会打「恢复失败（忽略）」并按新初始化继续——
+这是**预期行为**，不是错误。缺 `torch.optim.Muon`（torch < 2.10）时启动即抛
+RuntimeError，明确要求换 torch 而不是静默回退 AdamW。
+
+测试：`tests/test_td_learning.py` 追加 4 项（mix=0 逐位回归 / mix=1 纯分差
+tanh 精确值 / 线性混合 + 方向保持 / margin 单调 + 平局归零）；
+`tests/test_rl_selfplay_params.py` 参数面 71→74。
+
+#### B4：云端 A100 起跑命令（19 路 Muon 自弈）
+
+单机自弈 + 训练（CUDA 上 autocast+GradScaler 恒开，无需精度旗）：
+
+```bash
+python scripts/selfplay_train.py \
+  --model models/sft_v7/best.pt \
+  --board-size 19 --max-moves 640 --iters 200 --games-per-iter 32 \
+  --parallel-games 16 --mcts-threads 4 --num-threads 16 \
+  --temperature 1.0 --temp-end 0.1 --temp-moves 256 \
+  --root-noise 0.25 --mix 0.1 --mix-end 0.15 \
+  --optimizer muon --lr 3e-4 --value-lr-mult 0.5 \
+  --score-value-mix 0.4 --score-value-margin 20 \
+  --batch-size 512 --epochs 2 --buffer-size 1000 \
+  --gate-eval-games 200 --gate-eval-every 2 --gate-threshold 0.55 \
+  --async-pipeline 1 --device cuda \
+  --out models/az_v7 --save-every 2 \
+  --swanlab 1
+```
+
+要点：`--lr 3e-4`（自弈 PPO 比 SFT 保守一档；Muon 的 `match_rms_adamw` 让这个
+数值与 AdamW 同刻度）；`--root-noise 0.25` 只作用开局 256 手；仪表盘盯三处——
+`game/moves` 掉向 640 上限 = 劫循环污染、`game/black_win_rate` 偏离 0.5 = 贴目
+或先后手偏差、`game/value_mse` 应随 score-value-mix 生效稳步下降。续训接续
+checkpoint 即可（β/scaler/optimizer 状态都在存档里；换优化器会按新初始化重开，
+见 B3 注意）。
 
 ---
 
