@@ -77,11 +77,15 @@ class FixupNormAct(nn.Module):
 
 
 class OrdinaryBlock(nn.Module):
-    """官方 ``ResidualBlock``（``c_gpool=None``）。"""
+    """官方 ``ResidualBlock``（``c_gpool=None``）。
 
-    def __init__(self, channels, mid_channels):
+    ``pre_gamma``：pre-norm 是否带 γ（官方 released 模型的 pre-norm 经过
+    gwdc1 训练有 γ；自训 fixup 缺省无）。
+    """
+
+    def __init__(self, channels, mid_channels, pre_gamma=False):
         super().__init__()
-        self.normact1 = FixupNormAct(channels, use_gamma=False)
+        self.normact1 = FixupNormAct(channels, use_gamma=pre_gamma)
         self.conv1 = _ScaledConv2d(channels, mid_channels, 3, padding=1, bias=False)
         self.normact2 = FixupNormAct(mid_channels, use_gamma=True)
         self.conv2 = _ScaledConv2d(mid_channels, channels, 3, padding=1, bias=False)
@@ -102,16 +106,17 @@ class OrdinaryBlock(nn.Module):
 class GpoolBlock(nn.Module):
     """官方 ``GlobalPoolingResidualBlock``（``c_gpool`` 非空）。"""
 
-    def __init__(self, channels, mid_channels, gpool_channels):
+    def __init__(self, channels, mid_channels, gpool_channels,
+                 pre_gamma=False, gpool_gamma=False):
         super().__init__()
         mid_r = mid_channels - gpool_channels
         self.mid_r = mid_r
 
-        self.normact1 = FixupNormAct(channels, use_gamma=False)
+        self.normact1 = FixupNormAct(channels, use_gamma=pre_gamma)
         self.conv1 = _ScaledConv2d(channels, mid_r, 3, padding=1, bias=False)
         self.conv1g = _ScaledConv2d(channels, gpool_channels, 3, padding=1,
                                     bias=False)
-        self.normact_g = FixupNormAct(gpool_channels, use_gamma=False)
+        self.normact_g = FixupNormAct(gpool_channels, use_gamma=gpool_gamma)
         self.linear_g = _ScaledLinear(3 * gpool_channels, mid_r, bias=False)
         self.normact2 = FixupNormAct(mid_r, use_gamma=True)
         self.conv2 = _ScaledConv2d(mid_r, channels, 3, padding=1, bias=False)
@@ -158,11 +163,16 @@ class KatagoConvNet(nn.Module):
 
         self.stem = _ScaledConv2d(c['in_channels'], C, 3, padding=1, bias=False)
         self.global_fc = _ScaledLinear(c['global_channels'], C, bias=False)
+        # γ 条件承载（ktbin 导入官方 released 模型时打开；自训缺省全 False）
+        pre_gamma = bool(c.get('trunk_pre_gamma', False))
+        gpool_gamma = bool(c.get('trunk_gpool_gamma', False))
         self.blocks = nn.ModuleList([
-            GpoolBlock(C, M, G) if i in gpool_idx else OrdinaryBlock(C, M)
+            GpoolBlock(C, M, G, pre_gamma=pre_gamma, gpool_gamma=gpool_gamma)
+            if i in gpool_idx else OrdinaryBlock(C, M, pre_gamma=pre_gamma)
             for i in range(int(c['num_blocks']))
         ])
-        self.norm_trunkfinal = FixupNormAct(C, use_gamma=False)
+        self.norm_trunkfinal = FixupNormAct(
+            C, use_gamma=bool(c.get('trunk_final_gamma', False)))
 
         # 官方 V7 头（positional 签名）；score-belief 已并入 ValueHead
         self.policy_head = PolicyHead(C, c['policy_channels'],

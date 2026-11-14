@@ -51,7 +51,7 @@ import struct
 import subprocess
 import sys
 import zlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -64,11 +64,13 @@ from src.data.katago_bin import (  # noqa: E402  (IR facade，已逐字节验证
     BatchNormDesc,
     Block,
     ConvDesc,
+    GlobalPoolingResidualBlockDesc,
     MatBiasDesc,
     MatMulDesc,
     ModelDesc,
     NestedBottleneckDesc,
     PolicyHeadDesc,
+    ResidualBlockDesc,
     RMSNormDesc,
     TextFloat,
     TrunkDesc,
@@ -88,6 +90,8 @@ __all__ = [
     'pth_to_bin',
     'export_pth_to_bin',
     'import_bin_to_pth',
+    'model_to_state_conv',
+    'state_to_model_conv',
     'OFFICIAL_MODEL_NAME',
 ]
 
@@ -859,6 +863,375 @@ def state_to_model(state: Dict[str, Any], cfg: Dict[str, Any],
 
 
 # --------------------------------------------------------------------------- #
+# 3b. conv trunk 变体（b15c192 等 ResBlock/gpool，modelVersion ≤ 16）
+# --------------------------------------------------------------------------- #
+def _is_conv_model(desc: ModelDesc) -> bool:
+    """v17 NBT 之外、块种类 ⊆ {ordinary, gpool} ⇒ conv trunk 变体。"""
+    if desc.model_version >= 17:
+        return False
+    return {b.kind for b in desc.trunk.blocks} <= {'ordinary_block', 'gpool_block'}
+
+
+def _read_resnorm(bn: BatchNormDesc, what: str
+                  ) -> Tuple[Optional[np.ndarray], np.ndarray]:
+    """fixup BN（官方 write_bn 口径：mean=0/var=1 精确）→ (γ|None, β)。
+
+    scale 存在 ⇒ γ=scale−1（fp64 机制，γ_gwdc1 语义）；mean/var **逐元素**
+    精确校验（官方写出端就是 0/1，放偏差值会破坏字节往返）。
+    """
+    if not bool(np.all(bn.mean == 0)) or not bool(np.all(bn.variance == 1)):
+        raise KtBinError(f'{what}: 非 identity mean/var（真实 running-stats BN 不在支持范围）')
+    beta = _f32(bn.bias.reshape(-1))
+    if bn.has_scale:
+        return _gamma_from_scale(bn.scale), beta
+    return None, beta
+
+
+def model_to_state_conv(
+    desc: ModelDesc,
+    board_size: int = 19,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """官方 conv trunk .bin → KatagoConvNet (state_dict, cfg)。
+
+    γ 条件承载（跟随源文件形态，与 v17 的 ``nbt_p_gamma`` 同哲学）：
+      * ``trunk_pre_gamma``  ＝块 pre-norm（normact1）带 scale；
+      * ``trunk_gpool_gamma``＝gpool 块 gpool norm 带 scale；
+      * ``trunk_final_gamma``＝trunk tip 带 scale；
+      * mid norm（normact2）γ 是网络结构必需（use_gamma=True），无条件造键
+        （源无 scale ⇒ γ=0）。
+    """
+    import torch
+    _check(_is_conv_model(desc),
+           f'modelVersion {desc.model_version}：块种类不是 ordinary/gpool 残差 trunk')
+    t = desc.trunk
+    C = int(t.trunk_num_channels)
+    Gt = int(t.gpool_num_channels)
+
+    # ---- 官方 Model 全局单一激活 ------------------------------------------
+    acts = set()
+    for blk in t.blocks:
+        acts.add(blk.desc.pre_activation.activation_name)   # type: ignore[union-attr]
+        acts.add(blk.desc.mid_activation.activation_name)   # type: ignore[union-attr]
+    acts.add(t.trunk_tip_activation.activation_name)
+    p = desc.policy_head
+    v = desc.value_head
+    for a in (p.g1_activation, p.p1_activation, p.pass_activation,
+              v.v1_activation, v.v2_activation):
+        acts.add(a.activation_name)
+    _check(len(acts) == 1, f'激活不一致：{acts}（官方 Model 全局单一激活）')
+    activation = {'ACTIVATION_SILU': 'silu', 'ACTIVATION_RELU': 'relu'}[next(iter(acts))]
+
+    state: Dict[str, Any] = {}
+    state['stem.weight'] = _torch(t.initial_conv.to_torch_weight())
+    state['global_fc.weight'] = _torch(t.initial_matmul.to_torch_weight())
+
+    gpool_idx: list = []
+    pre_gamma_any = False
+    gpool_gamma_any = False
+    for bi, blk in enumerate(t.blocks):
+        d = blk.desc
+        n = f'blocks.{bi}'
+        if blk.kind == 'gpool_block':
+            _check(isinstance(d, GlobalPoolingResidualBlockDesc), f'{d.name}: gpool 块类型不符')
+            gpool_idx.append(bi)
+            gg: GlobalPoolingResidualBlockDesc = d
+            g_gamma, g_beta = _read_resnorm(gg.gpool_bn, gg.gpool_bn.name)
+            if g_gamma is not None:
+                gpool_gamma_any = True
+                state[f'{n}.normact_g.gamma'] = torch.from_numpy(
+                    g_gamma.reshape(-1)).clone()
+            state[f'{n}.normact_g.beta'] = torch.from_numpy(
+                g_beta.reshape(-1)).clone()
+            state[f'{n}.conv1g.weight'] = _torch(gg.gpool_conv.to_torch_weight())
+            state[f'{n}.linear_g.weight'] = _torch(gg.gpool_to_bias_mul.to_torch_weight())
+        else:
+            _check(isinstance(d, ResidualBlockDesc), f'{d.name}: ordinary 块类型不符')
+        gamma1, beta1 = _read_resnorm(d.pre_bn, f'{d.name}.normactconv1.norm')
+        if gamma1 is not None:
+            pre_gamma_any = True
+            state[f'{n}.normact1.gamma'] = torch.from_numpy(
+                gamma1.reshape(-1)).clone()
+        state[f'{n}.normact1.beta'] = torch.from_numpy(
+            beta1.reshape(-1)).clone()
+        state[f'{n}.conv1.weight'] = _torch(d.regular_conv.to_torch_weight())
+        # mid γ：结构必需，无条件造键（源无 scale ⇒ γ=0）
+        gamma2, beta2 = _read_resnorm(d.mid_bn, f'{d.name}.normactconv2.norm')
+        mid_c = int(d.mid_bn.num_channels)
+        gamma2_arr = gamma2 if gamma2 is not None else np.zeros(mid_c, np.float32)
+        state[f'{n}.normact2.gamma'] = torch.from_numpy(
+            gamma2_arr.reshape(-1)).clone()
+        state[f'{n}.normact2.beta'] = torch.from_numpy(
+            beta2.reshape(-1)).clone()
+        state[f'{n}.conv2.weight'] = _torch(d.final_conv.to_torch_weight())
+
+    # ---- trunk tip（conv 网络只支持 fixup BN；γ 条件承载）-------------------
+    _check(int(t.trunk_norm_kind) == 0,
+           f'trunkNormKind={t.trunk_norm_kind}：conv 网络只支持 fixup tip（0）')
+    tip = t.trunk_tip_bn
+    tip_gamma, tip_beta = _read_resnorm(tip, tip.name)
+    tip_gamma_any = tip_gamma is not None
+    if tip_gamma is not None:
+        state['norm_trunkfinal.gamma'] = torch.from_numpy(
+            tip_gamma.reshape(-1)).clone()
+    state['norm_trunkfinal.beta'] = torch.from_numpy(
+        tip_beta.reshape(-1)).clone()
+
+    # ---- policy head（与 v17 读取同构：头 BN 只取 bias）---------------------
+    _check(p.policy_out_channels == 2,
+           f'policyOutChannels={p.policy_out_channels}（conv 分支恒 2 通道）')
+    state['policy_head.conv1p.weight'] = _torch(p.p1_conv.to_torch_weight())
+    state['policy_head.conv1g.weight'] = _torch(p.g1_conv.to_torch_weight())
+    state['policy_head.biasg.beta'] = torch.from_numpy(
+        _f32(p.g1_bn.bias.reshape(-1))).reshape(1, -1, 1, 1).clone()
+    state['policy_head.linear_g.weight'] = _torch(p.gpool_to_bias_mul.to_torch_weight())
+    state['policy_head.bias2.beta'] = torch.from_numpy(
+        _f32(p.p1_bn.bias.reshape(-1))).reshape(1, -1, 1, 1).clone()
+    state['policy_head.conv2p.weight'] = _torch(p.p2_conv.to_torch_weight())
+    state['policy_head.linear_pass.weight'] = _torch(p.gpool_to_pass_mul.to_torch_weight())
+    state['policy_head.linear_pass.bias'] = torch.from_numpy(
+        _f32(p.gpool_to_pass_bias.weights.reshape(-1))).clone()
+    state['policy_head.linear_pass2.weight'] = _torch(p.gpool_to_pass_mul2.to_torch_weight())
+
+    # ---- value head ----------------------------------------------------------
+    state['value_head.conv1.weight'] = _torch(v.v1_conv.to_torch_weight())
+    state['value_head.bias1.beta'] = torch.from_numpy(
+        _f32(v.v1_bn.bias.reshape(-1))).reshape(1, -1, 1, 1).clone()
+    state['value_head.linear2.weight'] = _torch(v.v2_mul.to_torch_weight())
+    state['value_head.linear2.bias'] = torch.from_numpy(
+        _f32(v.v2_bias.weights.reshape(-1))).clone()
+    state['value_head.linear_valuehead.weight'] = _torch(v.v3_mul.to_torch_weight())
+    state['value_head.linear_valuehead.bias'] = torch.from_numpy(
+        _f32(v.v3_bias.weights.reshape(-1))).clone()
+    # sv3 = 官方 misc[0:4] + moremisc[0:2]（v15 写盘器同款拆分）
+    state['value_head.linear_miscvaluehead.weight'] = _torch(
+        v.sv3_mul.to_torch_weight()[:4])
+    state['value_head.linear_miscvaluehead.bias'] = torch.from_numpy(
+        _f32(v.sv3_bias.weights.reshape(-1)[:4])).clone()
+    state['value_head.linear_moremiscvaluehead.weight'] = _torch(
+        v.sv3_mul.to_torch_weight()[4:])
+    state['value_head.linear_moremiscvaluehead.bias'] = torch.from_numpy(
+        _f32(v.sv3_bias.weights.reshape(-1)[4:])).clone()
+    state['value_head.conv_ownership.weight'] = _torch(v.v_ownership_conv.to_torch_weight())
+
+    _pad_head_placeholders(desc, state, {
+        'policy_outputs': 6, 'trunk_channels': C,
+        'in_channels': desc.num_input_channels,
+        'value_channels': v.v1_conv.out_channels,
+        'value_hidden': v.v2_mul.out_channels,
+        'score_distr_components': 8,
+    })
+
+    cfg: Dict[str, Any] = {
+        'arch': 'conv',
+        'in_channels': desc.num_input_channels,
+        'global_channels': desc.num_input_global_channels,
+        'trunk_channels': C,
+        'mid_channels': int(t.mid_num_channels),
+        'trunk_gpool_channels': Gt,
+        'num_blocks': int(t.num_blocks),
+        'gpool_block_indices': tuple(gpool_idx),
+        'trunk_pre_gamma': pre_gamma_any,      # γ 条件承载：跟随源文件形态
+        'trunk_gpool_gamma': gpool_gamma_any,
+        'trunk_final_gamma': tip_gamma_any,
+        'activation': activation,
+        'policy_channels': int(p.p1_conv.out_channels),
+        'gpool_channels': int(p.g1_conv.out_channels),
+        'policy_outputs': 6,
+        'value_channels': int(v.v1_conv.out_channels),
+        'value_hidden': int(v.v2_mul.out_channels),
+        'score_distr_components': 8,
+        'board_size': int(board_size),
+    }
+    return state, cfg
+
+
+def _make_trunk_conv(state: Dict[str, Any], cfg: Dict[str, Any],
+                     activation: int) -> TrunkDesc:
+    """conv state_dict+cfg → TrunkDesc（官方 write_trunk 的 v15 口径）。"""
+    C = int(cfg['trunk_channels'])
+    M = int(cfg['mid_channels'])
+    G = int(cfg['trunk_gpool_channels'])
+    NB = int(cfg['num_blocks'])
+    gpool_set = set(int(i) for i in cfg.get('gpool_block_indices', ()))
+    blocks: list = []
+    for bi in range(NB):
+        n = f'blocks.{bi}'
+        pre_scale = (_gamma_plus_one(state[f'{n}.normact1.gamma'])
+                     if f'{n}.normact1.gamma' in state else None)
+        pre_bn = _bn_identity(f'model.blocks.{bi}.normactconv1.norm', C, pre_scale,
+                              state[f'{n}.normact1.beta'])
+        pre_act = ActivationDesc(name=f'model.blocks.{bi}.normactconv1.act',
+                                 activation=activation)
+        # mid BN 通道数＝conv1 输出（普通块 M、gpool 块 M−G）
+        mid_c = int(np.asarray(state[f'{n}.conv1.weight']).shape[0])
+        mid_bn = _bn_identity(f'model.blocks.{bi}.normactconv2.norm', mid_c,
+                              _gamma_plus_one(state[f'{n}.normact2.gamma']),
+                              state[f'{n}.normact2.beta'])
+        mid_act = ActivationDesc(name=f'model.blocks.{bi}.normactconv2.act',
+                                 activation=activation)
+        final_conv = _conv(f'model.blocks.{bi}.normactconv2.conv',
+                           state[f'{n}.conv2.weight'])
+        if bi in gpool_set:
+            g_scale = (_gamma_plus_one(state[f'{n}.normact_g.gamma'])
+                       if f'{n}.normact_g.gamma' in state else None)
+            blocks.append(Block(
+                kind='gpool_block',
+                desc=GlobalPoolingResidualBlockDesc(
+                    name=f'model.blocks.{bi}',
+                    pre_bn=pre_bn,
+                    pre_activation=pre_act,
+                    regular_conv=_conv(f'model.blocks.{bi}.normactconv1.convpool.conv1r',
+                                       state[f'{n}.conv1.weight']),
+                    gpool_conv=_conv(f'model.blocks.{bi}.normactconv1.convpool.conv1g',
+                                     state[f'{n}.conv1g.weight']),
+                    gpool_bn=_bn_identity(f'model.blocks.{bi}.normactconv1.convpool.normg',
+                                          G, g_scale, state[f'{n}.normact_g.beta']),
+                    gpool_activation=ActivationDesc(
+                        name=f'model.blocks.{bi}.normactconv1.convpool.actg',
+                        activation=activation),
+                    gpool_to_bias_mul=_mm(
+                        f'model.blocks.{bi}.normactconv1.convpool.linear_g',
+                        state[f'{n}.linear_g.weight']),
+                    mid_bn=mid_bn,
+                    mid_activation=mid_act,
+                    final_conv=final_conv,
+                )))
+        else:
+            blocks.append(Block(
+                kind='ordinary_block',
+                desc=ResidualBlockDesc(
+                    name=f'model.blocks.{bi}',
+                    pre_bn=pre_bn,
+                    pre_activation=pre_act,
+                    regular_conv=_conv(f'model.blocks.{bi}.normactconv1.conv',
+                                       state[f'{n}.conv1.weight']),
+                    mid_bn=mid_bn,
+                    mid_activation=mid_act,
+                    final_conv=final_conv,
+                )))
+    # fixup tip：γ 条件承载（与 model_to_state_conv 对称）
+    tip_scale = (_gamma_plus_one(state['norm_trunkfinal.gamma'])
+                 if 'norm_trunkfinal.gamma' in state else None)
+    tip_bn = _bn_identity('model.norm_trunkfinal', C, tip_scale,
+                          state['norm_trunkfinal.beta'])
+    return TrunkDesc(
+        name='trunk',
+        num_blocks=NB,
+        trunk_num_channels=C,
+        mid_num_channels=M,
+        regular_num_channels=M - G,
+        dilated_num_channels=G,
+        gpool_num_channels=G,
+        trunk_norm_kind=0,
+        trunk_options=(0, 0, 0, 0, 0),
+        initial_conv=_conv('model.conv_spatial', state['stem.weight']),
+        initial_matmul=_mm('model.linear_global', state['global_fc.weight']),
+        blocks=blocks,
+        trunk_tip_bn=tip_bn,
+        trunk_tip_rmsnorm=RMSNormDesc(
+            'unused_trunk_tip_rmsnorm', 0, TextFloat.of(1.0), False, 0,
+            np.zeros(0, np.float32), np.zeros(0, np.float32)),
+        trunk_tip_activation=ActivationDesc(
+            name='model.act_trunkfinal', activation=activation),
+        sgf_metadata_encoder=None,
+    )
+
+
+#: conv 变体缺省（官方 b15c192 是 v15；multipliers 沿用官方默认）
+CONV_MODEL_VERSION = 15
+CONV_MODEL_NAME = 'b15c192'
+
+
+def state_to_model_conv(state: Dict[str, Any], cfg: Dict[str, Any],
+                        model_version: int = CONV_MODEL_VERSION,
+                        name: str = CONV_MODEL_NAME,
+                        multipliers: Optional[Dict[str, str]] = None) -> ModelDesc:
+    """conv state_dict+cfg → 官方 IR（``ModelDesc``，v15 无 options/dummies）。"""
+    activation = _activation_from_state(state, cfg)
+    m = multipliers or {}
+    return ModelDesc(
+        name=name,
+        sha256='',
+        model_version=int(model_version),
+        num_input_channels=int(cfg['in_channels']),
+        num_input_global_channels=int(cfg['global_channels']),
+        td_score_multiplier=TextFloat(m.get('td_score_multiplier', '20.0')),
+        score_mean_multiplier=TextFloat(m.get('score_mean_multiplier', '20.0')),
+        score_stdev_multiplier=TextFloat(m.get('score_stdev_multiplier', '20.0')),
+        lead_multiplier=TextFloat(m.get('lead_multiplier', '20.0')),
+        variance_time_multiplier=TextFloat(m.get('variance_time_multiplier', '40.0')),
+        shortterm_value_error_multiplier=TextFloat(
+            m.get('shortterm_value_error_multiplier', '0.25')),
+        shortterm_score_error_multiplier=TextFloat(
+            m.get('shortterm_score_error_multiplier', '150.0')),
+        meta_encoder_version=0,
+        prefer_pass_alive_under_suicide_rules=False,
+        prefer_exclude_territory_adjacent_to_atari=False,
+        model_options=(0, 0, 0, 0, 0),
+        trunk=_make_trunk_conv(state, cfg, activation),
+        policy_head=_make_policy_head(state, cfg),
+        value_head=_make_value_head(state, cfg),
+    )
+
+
+def _conv_cfg_from_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    """裸 conv state_dict（无 ktbin 盒子）→ cfg（全部从形状推导）。
+
+    供 ``pth_to_bin`` 的裸 pth 路径：键名（stem./global_fc./blocks.N.）即
+    KatagoConvNet 的结构，激活缺省 relu（b15c192 口径）。
+    """
+
+    def shp(k: str) -> tuple:
+        return tuple(np.asarray(state[k]).shape)
+
+    _check('stem.weight' in state and 'global_fc.weight' in state,
+           '裸 pth 缺 stem.weight/global_fc.weight：无法识别为 conv 网络')
+    c_in, C = int(shp('stem.weight')[1]), int(shp('stem.weight')[0])
+    g_in = int(shp('global_fc.weight')[1])
+    nbs = [int(k.split('.')[1]) for k in state
+           if k.startswith('blocks.') and k.endswith('.conv2.weight')]
+    _check(nbs, '裸 pth 无 blocks.N.conv2.weight 键')
+    nb = max(nbs) + 1
+    gpool_idx = tuple(i for i in range(nb)
+                      if f'blocks.{i}.conv1g.weight' in state
+                      and f'blocks.{i}.normact_g.beta' in state)
+    mid = C
+    for i in range(nb):
+        if i not in gpool_idx:
+            mid = int(shp(f'blocks.{i}.conv1.weight')[0])
+            break
+    gt = int(shp(f'blocks.{gpool_idx[0]}.conv1g.weight')[0]) if gpool_idx else 0
+    # γ 条件承载的一致性（结构上要么全有要么全无）
+    pre_keys = [f'blocks.{i}.normact1.gamma' in state for i in range(nb)]
+    _check(len(set(pre_keys)) == 1, 'normact1.gamma 键跨块不一致')
+    _check(all(f'blocks.{i}.normact2.gamma' in state for i in range(nb)),
+           'normact2.gamma 缺失（mid γ 是结构必需）')
+    gk = [f'blocks.{i}.normact_g.gamma' in state for i in gpool_idx]
+    _check(len(set(gk)) <= 1, 'normact_g.gamma 键跨 gpool 块不一致')
+    return {
+        'arch': 'conv',
+        'in_channels': c_in,
+        'global_channels': g_in,
+        'trunk_channels': C,
+        'mid_channels': mid,
+        'trunk_gpool_channels': gt,
+        'num_blocks': nb,
+        'gpool_block_indices': gpool_idx,
+        'trunk_pre_gamma': all(pre_keys),
+        'trunk_gpool_gamma': all(gk) if gk else False,
+        'trunk_final_gamma': 'norm_trunkfinal.gamma' in state,
+        'activation': 'relu',
+        'policy_channels': int(shp('policy_head.conv1p.weight')[0]),
+        'gpool_channels': int(shp('policy_head.conv1g.weight')[0]),
+        'policy_outputs': int(shp('policy_head.conv2p.weight')[0]),
+        'value_channels': int(shp('value_head.conv1.weight')[0]),
+        'value_hidden': int(shp('value_head.linear2.weight')[0]),
+        'score_distr_components': int(shp('value_head.linear_s3.weight')[0]),
+        'board_size': 19,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 4. pth 盒子 / 顶层 API
 # --------------------------------------------------------------------------- #
 def None_or_deflate(raw: bytes) -> bytes:  # noqa: N802 —— 顶层可读性
@@ -918,7 +1291,10 @@ def bin_to_pth(bin_path: str, out_pth: str, *, board_size: int = 19) -> Dict[str
     """
     import torch
     model, env = load_bin(bin_path)
-    state, cfg = model_to_state(model, board_size=board_size)
+    if _is_conv_model(model):
+        state, cfg = model_to_state_conv(model, board_size=board_size)
+    else:
+        state, cfg = model_to_state(model, board_size=board_size)
     is_gz = raw_is_gzip(bin_path)
     box: Dict[str, Any] = {
         'format': _PTH_FORMAT,
@@ -974,16 +1350,31 @@ def pth_to_bin(pth_path: str, out_path: str, *,
     - ``verify_roundtrip=True``：写后立即回读做容器 CRC/ISIZE + 载荷 byte-diff。
     """
     obj = _torch_load(pth_path)
-    _check(isinstance(obj, dict) and obj.get('format') == _PTH_FORMAT,
-           f'{pth_path}: 不是 ktbin/1 pth 盒子')
-    state = obj['model']
-    cfg = obj.get('cfg', {})
-    bin_meta = obj.get('bin', {})
-    model = state_to_model(
-        state, cfg,
-        model_version=int(bin_meta.get('model_version', MODEL_VERSION)),
-        name=str(bin_meta.get('name', OFFICIAL_MODEL_NAME)),
-        multipliers=bin_meta.get('multipliers'))
+    if isinstance(obj, dict) and obj.get('format') == _PTH_FORMAT:
+        state = obj['model']
+        cfg = obj.get('cfg', {})
+        bin_meta = obj.get('bin', {})
+    else:
+        # 裸 state_dict（无盒子）：按键名识别 conv 网络，cfg 从形状推导
+        state = obj
+        if isinstance(obj, dict) and isinstance(obj.get('state_dict'), dict):
+            state = obj['state_dict']
+        _check(isinstance(state, dict) and bool(state),
+               f'{pth_path}: 不认识的 pth 结构（既非 ktbin/1 盒子也非 state_dict）')
+        cfg = _conv_cfg_from_state(state)
+        bin_meta = {}
+    if str(cfg.get('arch', '')) == 'conv':
+        model = state_to_model_conv(
+            state, cfg,
+            model_version=int(bin_meta.get('model_version', CONV_MODEL_VERSION)),
+            name=str(bin_meta.get('name', CONV_MODEL_NAME)),
+            multipliers=bin_meta.get('multipliers'))
+    else:
+        model = state_to_model(
+            state, cfg,
+            model_version=int(bin_meta.get('model_version', MODEL_VERSION)),
+            name=str(bin_meta.get('name', OFFICIAL_MODEL_NAME)),
+            multipliers=bin_meta.get('multipliers'))
     payload = _payload_of(model)
 
     container_reused = False
