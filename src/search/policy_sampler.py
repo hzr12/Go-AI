@@ -90,7 +90,8 @@ class MoveSample(NamedTuple):
     policy: np.ndarray
 
 
-def temperature_sample(probs, mc, rng=None, temp_init=1.0, temp_end=0.1):
+def temperature_sample(probs, mc, rng=None, temp_init=1.0, temp_end=0.1,
+                       progress_moves=None):
     """温度衰减采样（搬迁前的 `_temperature_sample`，逐字未改的默认行为）。
 
     返回 (mv, logp_old, p_norm)：
@@ -105,9 +106,17 @@ def temperature_sample(probs, mc, rng=None, temp_init=1.0, temp_end=0.1):
 
     默认仍用全局 `np.random`（保持既有 RNG 序列不变）；传 `rng` 给测试一个确定的
     采样源（`np.random.Generator` 或 `RandomState` 都有 `.choice`）。
+
+    B2（2026-11-14）：`progress_moves` = 衰减**视界**（多少手走完 temp_init→
+    temp_end）。旧公式把 30 写死在分母里：9 路（max_moves 162）尚可，19 路
+    （max_moves 640）等于**第 31 手起就恒在 temp_end=0.1 附近采样**，后 610 手
+    全是近贪心走子 —— 自对弈的探索在布局阶段就结束了，采集回来的几乎都是同一个
+    「最佳」分支。传 None（默认）仍走 30，逐位保持旧行为；selfplay 侧按
+    max_moves 比例传（见 `--temp-moves`）。
     """
     n_actions = len(probs)
-    progress = min(1.0, mc / max(30, 1))
+    horizon = 30 if progress_moves is None else int(progress_moves)
+    progress = min(1.0, mc / max(horizon, 1))
     temp = temp_init - progress * (temp_init - temp_end)
     p = np.asarray(probs).reshape(-1).astype(np.float64)
     p[-1] = max(p[-1], 0.0)
@@ -188,7 +197,8 @@ def behavior_distribution(values, masked_policy, n_actions, lookahead_temp,
 
 def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
                 lookahead_temp=0.2, mix=DEFAULT_MIX, mc=0, rng=None,
-                temp_init=1.0, temp_end=0.1) -> MoveSample:
+                temp_init=1.0, temp_end=0.1, progress_moves=None,
+                root_noise=0.0, mix_end=None) -> MoveSample:
     """推演 + 采样一步。返回 `MoveSample`（字段见其 docstring）。
 
     Args:
@@ -202,6 +212,18 @@ def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
         rng: 采样源（默认全局 np.random；测试传 Generator）。
         temp_init / temp_end: A1 采样温度端点（CLI 的 `--temperature` /
             `--temp-end`；默认 1.0/0.1 = 旧硬编码）；<=0 的 temp_init 走贪心。
+        progress_moves: B2 温度衰减视界（手）。None = 30（旧行为，逐位不变）；
+            selfplay 传 `--temp-moves`（默认 max_moves 的 40%）—— 19 路上
+            30 手的视界会让后 600 手全部近贪心采样。
+        root_noise: B2 开局多样性 —— 在行为分布 q 上叠加的 Dirichlet 扰动
+            强度（0 = 关闭，旧行为逐位不变）。每次采样前对 q 有效支撑重新抽
+            一份噪声：q' = (1-a)·q + a·Dir(1)，a = root_noise。只在 mc <
+            progress_moves（即温度尚在衰减的开局阶段）生效，中后盘关掉 ——
+            那是收敛阶段，加噪只会污染标签。
+        mix_end: B2 mix 课程的终点。None = 用 mix 恒定（旧行为）。给了就按
+            手数进度把「分给根策略的质量」从 mix 线性移到 mix_end：开盘多信
+            推演（mix 小 → q 更锐、更多样），中后盘多信策略（mix 大 → 更稳）。
+            与 temp 共用同一 progress_moves 视界。
 
      调用方负责：把 `sample.action` 落到盘上，若 `board.play()` 拒绝（理论上
     不会：q 只在合法点上有质量，但 pass 槽与 ko 规则仍可能拒绝），要回退 pass
@@ -242,10 +264,37 @@ def sample_move(ai, board, my_hist, op_hist, to_play, topk=12, width=4, depth=2,
             n_channels=n_channels, topk=topk, width=width, depth=depth,
             planes=planes)
 
-    q0 = behavior_distribution(res.values, res.policy, n, lookahead_temp, mix,
+    # B2：mix 课程 —— 与温度共用同一视界，开盘到中后盘把「根策略质量」从
+    # mix 线性移到 mix_end。None = 恒定 mix（旧行为逐位不变）。
+    _mix = float(mix)
+    if mix_end is not None:
+        _hz_m = 30 if progress_moves is None else int(progress_moves)
+        _prog_m = min(1.0, mc / max(_hz_m, 1))
+        _mix = _mix + _prog_m * (float(mix_end) - _mix)
+    q0 = behavior_distribution(res.values, res.policy, n, lookahead_temp, _mix,
                                legal_mask=mask)
+    # B2：开局多样性扰动 —— 只在温度仍在衰减的开局阶段叠加。logq 必须锚定
+    # **扰动后**的行为分布（它就是真正被采样的分布），所以这一步必须在
+    # temperature_sample 之前、且在 logq 计算之前完成。
+    _noise = float(root_noise)
+    if _noise > 0.0:
+        _hz = 30 if progress_moves is None else int(progress_moves)
+        if mc < _hz:
+            _chooser = np.random if rng is None else rng
+            sup = np.flatnonzero(q0 > 0.0)
+            if sup.size > 1:
+                # 合法的 rng 来源（np.random 模块 / numpy Generator）都直接有
+                # dirichlet；这里兜一层底是为了不让「不相干的 RNG 替身」把整局
+                # 采集炸掉 —— 多样性扰动是可选增强，不该成为崩溃点。
+                _dir = getattr(_chooser, 'dirichlet', None)
+                if _dir is None:
+                    _dir = np.random.dirichlet
+                dir_noise = _dir(np.ones(sup.size))
+                q0 = (1.0 - _noise) * q0
+                q0[sup] += _noise * dir_noise
     mv, _, p_norm = temperature_sample(q0, mc, rng=rng,
-                                       temp_init=temp_init, temp_end=temp_end)
+                                       temp_init=temp_init, temp_end=temp_end,
+                                       progress_moves=progress_moves)
 
     pi = np.asarray(res.policy, dtype=np.float64).reshape(-1)
     pis = pi.sum()

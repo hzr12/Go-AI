@@ -46,6 +46,15 @@ def _selfplay_kwargs(args, bs):
         # A1: 温度衰减终点 —— 随手数 mc/30 线性从 temperature 衰减到本值。
         # 旧实现终点硬编码 0.1；<=0 时整体退化为贪心采样。
         'temp_end': getattr(args, 'temp_end', 0.1),
+        # B2: 温度衰减视界（手）。旧公式把 30 写死在分母里 ⇒ 19 路（max_moves
+        # 640）第 31 手起就恒在 temp_end，后 610 手近贪心、探索提前结束。
+        # --temp-moves 0（默认）= 自动取 max_moves 的 40%；>0 = 显式手数。
+        'temp_moves': _resolve_temp_moves(args, bs),
+        # B2: 开局 Dirichlet 多样性扰动强度（0 = 关，旧行为逐位不变）
+        'root_noise': float(getattr(args, 'root_noise', 0.0)),
+        # B2: mix 课程终点。None = 恒定 mix（旧行为）；给了就按手数进度把
+        # 分给根策略的质量从 mix 线性移到本值。
+        'mix_end': _resolve_mix_end(args),
         # N 步 minimax 推演：与 webui 的 --policy-depth/width/topk 同一套语义
         'lookahead_depth': getattr(args, 'lookahead_depth', 2),
         'lookahead_topk': getattr(args, 'lookahead_topk', 12),
@@ -55,6 +64,37 @@ def _selfplay_kwargs(args, bs):
         # q 里分给根策略的质量（保证满支撑，见 policy_sampler 模块 docstring）
         'mix': getattr(args, 'lookahead_mix', DEFAULT_MIX),
     }
+
+
+#: B2 温度衰减视界的自动比例（--temp-moves 0 时用）：max_moves 的 40%。
+#: 依据是 19 路正常对局布局+中盘约 200-260 手，探索应当覆盖到中盘才算「采到
+#: 不同棋」；40% × 640 ≈ 256 手，正好落在中盘尾。9 路（max_moves 162）得到
+#: 65 手，比旧写死的 30 更宽，但量级仍是「布局」尺度，不会退化为全程高温。
+TEMP_MOVES_RATIO = 0.4
+
+
+def _resolve_temp_moves(args, bs):
+    """--temp-moves：>0 用显式值；<=0 自动取 max_moves 的 40%。
+
+    返回的温度视界必须与 `max_moves` 口径一致 —— 后者在 worker 侧走的是
+    「None → 3×点数」。两条路径都从同一个 `_selfplay_kwargs` 出去，所以这里
+    按同一条规则先解析出 max_moves 再取比例，避免出现「串行 256 手 / 并行
+    30 手」这种静默分叉（这正是本模块存在的理由）。
+    """
+    explicit = float(getattr(args, 'temp_moves', 0) or 0)
+    if explicit > 0:
+        return int(explicit)
+    max_moves = getattr(args, 'max_moves', None) or 3 * bs * bs
+    return max(1, int(round(TEMP_MOVES_RATIO * float(max_moves))))
+
+
+def _resolve_mix_end(args):
+    """--mix-end：<0（默认）= 关闭课程、沿用恒定 mix；>=0 = 终点值。"""
+    raw = getattr(args, 'mix_end', -1.0)
+    if raw is None:
+        return None
+    raw = float(raw)
+    return None if raw < 0 else raw
 
 
 #: 去 MCTS 后**归档**（保留定义、不生效）的参数 → 各自原本管什么。

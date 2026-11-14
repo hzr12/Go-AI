@@ -63,6 +63,11 @@ _SPEC_TABLE = {
     'temperature': 1.0,
     # A1：--temp-end 默认 0.1 = 修复前硬编码的衰减终点
     'temp_end': 0.1,
+    # B2：--temp-moves 默认 0（自动）= max_moves 的 40% = 0.4*640 = 256
+    'temp_moves': 256,
+    # B2：开局多样性扰动默认关闭、mix 课程默认关闭（两者都是旧行为）
+    'root_noise': 0.0,
+    'mix_end': None,
     # ---- N 步 minimax 推演（去 MCTS 后新增的行为参数）----
     'lookahead_depth': 2,
     'lookahead_topk': 12,
@@ -88,6 +93,9 @@ _SPEC_TABLE = {
 # （worker 侧就取 `args.board_size`），一并锁住。
 _MAPPED_DESTS = (
     'board_size', 'max_moves', 'temperature', 'temp_end',
+    # B2：采集质量三参数（temp_moves 走 _resolve_temp_moves，同样要在
+    # argparse 里真实存在，否则 getattr 兜底会静默吃掉改名）
+    'temp_moves', 'root_noise', 'mix_end',
     'lookahead_depth', 'lookahead_topk', 'lookahead_width',
     'lookahead_temp', 'lookahead_mix',
 )
@@ -343,6 +351,10 @@ _EXPECTED_PARAM_SURFACE = (
     ('--temperature', 'float', 1.0),
     # A1（2026-11-08）：温度衰减终点（策略净 temp_init→temp_end 可传参）
     ('--temp-end', 'float', 0.1),
+    # ---- B2（2026-11-14）：采集质量三参数（温度视界 / 开局多样性 / mix 课程）----
+    ('--temp-moves', 'int', 0),
+    ('--root-noise', 'float', 0.0),
+    ('--mix-end', 'float', -1.0),
     # ---- 2026-09-30 去 MCTS：新增 5 个 N 步 minimax 推演参数 ----
     ('--lookahead-depth', 'int', 2),
     ('--lookahead-topk', 'int', 12),
@@ -448,6 +460,14 @@ _EXPERIMENT_NEW_PARAMS = (
     ('--use-sample-pool', 'int', 0),
 )
 
+#: B2（2026-11-14）采集质量三参数：默认值全部等于旧行为（关/自动），
+#: 所以「不传任何新旗」的自对弈与改造前逐位一致。
+_B2_NEW_PARAMS = (
+    ('--temp-moves', 'int', 0),
+    ('--root-noise', 'float', 0.0),
+    ('--mix-end', 'float', -1.0),
+)
+
 
 def _real_param_surface():
     """从 main() 源码 AST 抽出 [(flag, type, default, help)]，按源码行号排序。
@@ -505,8 +525,8 @@ def test_param_surface_matches_itemised_list_exactly():
                        f'路线图 D11 只允许 P3.0 +3 个参数，不许顺手多加')
     assert not wrong, (f'这些参数的 type/default 与清单不符（实为 type, default, 期望）: '
                        f'{wrong}')
-    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 68, \
-        f'参数面应恰好 68 项（67 + 2026-11-08 B1 加 --use-sample-pool），实为 {len(surface)}'
+    assert len(surface) == len(_EXPECTED_PARAM_SURFACE) == 71, \
+        f'参数面应恰好 71 项（68 + 2026-11-14 B2 加 3 个采集质量参数），实为 {len(surface)}'
 
 
 def test_delta_is_exactly_three_ppo_kl_params():
@@ -531,7 +551,8 @@ def test_delta_is_exactly_three_ppo_kl_params():
     """
     surface = _surface_by_flag()
     before = (set(_EXPECTED_PARAM_SURFACE) - set(_P3_0_NEW_PARAMS)
-              - set(_LOOKAHEAD_NEW_PARAMS) - set(_EXPERIMENT_NEW_PARAMS))
+              - set(_LOOKAHEAD_NEW_PARAMS) - set(_EXPERIMENT_NEW_PARAMS)
+              - set(_B2_NEW_PARAMS))
     assert len(before) == 51, f'P3.0 前的基线应是 51 项，实为 {len(before)}'
     for flag, type_name, default in _P3_0_NEW_PARAMS:
         got = surface.get(flag, (None, _NO_DEFAULT))
@@ -550,10 +571,15 @@ def test_delta_is_exactly_three_ppo_kl_params():
         assert (got[0], got[1]) == (type_name, default), \
             f'{flag} 实为 type={got[0]} default={got[1]}，' \
             f'期望 type={type_name} default={default}'
-    assert len(surface) - len(before) == 17, \
+    for flag, type_name, default in _B2_NEW_PARAMS:
+        got = surface.get(flag, (None, _NO_DEFAULT))
+        assert (got[0], got[1]) == (type_name, default), \
+            f'{flag} 实为 type={got[0]} default={got[1]}，' \
+            f'期望 type={type_name} default={default}'
+    assert len(surface) - len(before) == 20, \
         (f'增量应是 3 个 PPO/KL + 6 个推演/权重参数 + 8 个 2026-11-08 实验参数'
-         f'（A1 温度终点 / A2 gate×3 / A5 worker 设备 / B3 aug-mult / B5 try-compile'
-         f' / B1 use-sample-pool）（{len(surface)} - {len(before)}）')
+         f' + 3 个 2026-11-14 B2 采集质量参数'
+         f'（{len(surface)} - {len(before)}）')
     assert not {f for f, _, _ in before} - set(surface), \
         '不允许删任何既有参数（MCTS 参数按 D1 保留定义、只归档）'
 

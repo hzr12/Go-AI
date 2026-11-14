@@ -274,6 +274,9 @@ class SelfPlayWorker(Process):
 
             # 走子器一次给出 planes / 行为分布 q / 根估值 / 根 policy π，
             # planes 与推演**共用同一次**特征计算（不再像改造前那样算两遍）。
+            # B2：温度视界 / 开局多样性 / mix 课程三参数与串行路径同源 ——
+            # 都从 `_selfplay_kwargs` 的解析口径取，避免并行与串行跑出不同对局。
+            from src.selfplay.config import _resolve_mix_end, _resolve_temp_moves
             s = sample_move(
                 ai, board, hists[0], hists[1], to_play,
                 topk=getattr(self.args, 'lookahead_topk', 12),
@@ -281,7 +284,13 @@ class SelfPlayWorker(Process):
                 depth=getattr(self.args, 'lookahead_depth', 2),
                 lookahead_temp=getattr(self.args, 'lookahead_temp', 0.2),
                 mix=getattr(self.args, 'lookahead_mix', 0.1),
-                mc=mc)
+                mc=mc,
+                temp_init=getattr(self.args, 'temperature', 1.0),
+                temp_end=getattr(self.args, 'temp_end', 0.1),
+                progress_moves=_resolve_temp_moves(self.args,
+                                                   self.args.board_size),
+                root_noise=float(getattr(self.args, 'root_noise', 0.0)),
+                mix_end=_resolve_mix_end(self.args))
             mv = s.action
             mask = s.mask
             pmv = -1 if mv == n_actions - 1 else mv

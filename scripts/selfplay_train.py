@@ -200,7 +200,8 @@ def maybe_autocast(device, dtype=torch.float16):
 # --------------------------------------------------------------------------- #
 def self_play_game(ai, board_size, max_moves, temperature,
                    lookahead_depth=2, lookahead_topk=12, lookahead_width=4,
-                   lookahead_temp=0.2, mix=DEFAULT_MIX, temp_end=0.1):
+                   lookahead_temp=0.2, mix=DEFAULT_MIX, temp_end=0.1,
+                   temp_moves=None, root_noise=0.0, mix_end=None):
     """一局自对弈（**无 MCTS**：N 步 minimax 推演采样）。返回 (data, score)，
     score = 终局分（黑-白）。
 
@@ -209,6 +210,14 @@ def self_play_game(ai, board_size, max_moves, temperature,
     1.0 线性衰减到 0.1）。现在 `temperature` = 锐化初值、`temp_end` = 终点，
     二者透传到 `temperature_sample`；`temperature <= 0` 语义为贪心 argmax。
     默认 (1.0, 0.1) 与旧硬编码一致 ⇒ 默认行为逐位不变。
+
+    B2（2026-11-14）：三个采集质量旋钮透传到 `sample_move`：
+      · `temp_moves` 温度衰减视界（手）。旧公式把 30 写死在分母里 —— 19 路
+        max_moves=640 时第 31 手起就恒在 temp_end 采样，后 610 手全是近贪心，
+        探索在布局阶段就结束了。传 None 保持 30（逐位旧行为）；CLI 的
+        `--temp-moves` 默认 0=自动取 max_moves 的 40%。
+      · `root_noise` 开局 Dirichlet 多样性扰动强度（0=关）。
+      · `mix_end` mix 课程终点（None=恒定 mix）。
 
     2026-09-30 的吞吐改造：原来这里是 `MCTS.search(simulations=sims)`，1 卡 910A
     上每手约 48 次前向（`--sims 48`），占 RL 算力的绝大部分。现在每手只做
@@ -259,7 +268,9 @@ def self_play_game(ai, board_size, max_moves, temperature,
         s = sample_move(ai, board, hists[0], hists[1], to_play,
                         topk=lookahead_topk, width=lookahead_width,
                         depth=lookahead_depth, lookahead_temp=lookahead_temp,
-                        mix=mix, mc=mc, temp_init=temperature, temp_end=temp_end)
+                        mix=mix, mc=mc, temp_init=temperature, temp_end=temp_end,
+                        progress_moves=temp_moves, root_noise=root_noise,
+                        mix_end=mix_end)
         mv = s.action
         pmv = -1 if mv == n_actions - 1 else mv
         success = board.play(pmv)
@@ -940,6 +951,17 @@ def main():
     ap.add_argument("--temp-end", type=float, default=0.1,
                     help="采样温度衰减终点（随手数 mc/30 从 --temperature 线性衰减到本值）"
                          "；<=0 = 自开局即贪心。默认 0.1 = 修复前的硬编码终点")
+    # ---- B2（2026-11-14）：采集质量三参数 ----
+    ap.add_argument("--temp-moves", type=int, default=0,
+                    help="温度衰减视界（手）。0=自动取 max-moves 的 40%%；"
+                         "旧公式把 30 写死在分母里 ⇒ 19 路第 31 手起就恒在 "
+                         "temp-end 采样（后 600 手近贪心、探索提前结束）")
+    ap.add_argument("--root-noise", type=float, default=0.0,
+                    help="开局 Dirichlet 多样性扰动强度（0=关，旧行为逐位不变）；"
+                         "仅在温度尚未衰减完的开局阶段生效")
+    ap.add_argument("--mix-end", type=float, default=-1.0,
+                    help="mix 课程终点（<0=关，恒定 mix）。给了就按手数进度把分给"
+                         "根策略的质量从 --lookahead-mix 线性移到本值")
     # ---- N 步 minimax 推演（2026-09-30 去 MCTS 后新增的落子参数）----
     ap.add_argument("--lookahead-depth", type=int, default=2,
                     help="推演层数（0=纯策略采样）。每层一次批量前向")
